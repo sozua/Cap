@@ -32,14 +32,19 @@ export function createTauriEventListener<T>(
 	callback: (payload: T) => void,
 ): void {
 	let aborted = false;
-	const unlisten = eventListener.listen((event) => {
-		if (aborted) return;
-		callback(event.payload);
-	});
+	const unlisten = eventListener
+		.listen((event) => {
+			if (aborted) return;
+			callback(event.payload);
+		})
+		.catch((err) => {
+			console.error("[createTauriEventListener] Failed to listen:", err);
+			return () => {};
+		});
 
 	onCleanup(() => {
 		aborted = true;
-		unlisten.then((cleanup) => cleanup());
+		unlisten.then((cleanup) => cleanup()).catch(() => {});
 	});
 }
 

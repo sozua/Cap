@@ -6,8 +6,15 @@ pub mod win;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(target_os = "linux")]
+pub mod linux_startup;
+
 #[cfg(target_os = "macos")]
 pub use macos::*;
+
 use tracing::instrument;
 
 #[derive(Debug, Serialize, Deserialize, Type, Default)]

@@ -1,3 +1,4 @@
+use crate::camera_compat::{self, CameraFeedLock};
 use anyhow::anyhow;
 use cap_fail::fail;
 use cap_project::CursorMoveEvent;
@@ -10,12 +11,11 @@ use cap_project::{
 };
 #[cfg(target_os = "macos")]
 use cap_recording::SendableShareableContent;
-use cap_recording::feeds::camera::CameraFeedLock;
 #[cfg(target_os = "macos")]
 use cap_recording::sources::screen_capture::SourceError;
 use cap_recording::{
     RecordingMode,
-    feeds::{camera, microphone},
+    feeds::microphone,
     instant_recording,
     recovery::RecoveryManager,
     sources::MicrophoneSourceError,
@@ -291,11 +291,11 @@ pub async fn list_capture_windows() -> Vec<CaptureWindow> {
 
 #[tauri::command(async)]
 #[specta::specta]
-pub fn list_cameras() -> Vec<cap_camera::CameraInfo> {
+pub fn list_cameras() -> Vec<camera_compat::CameraInfo> {
     if !permissions::do_permissions_check(false).camera.permitted() {
         return vec![];
     }
-    cap_camera::list_cameras().collect()
+    camera_compat::list_cameras().collect()
 }
 
 #[derive(Debug, Clone, serde::Serialize, specta::Type)]
@@ -635,49 +635,47 @@ pub async fn start_recording(
     }
 
     let video_upload_info = match inputs.mode {
-        RecordingMode::Instant => {
-            match AuthStore::get(&app).ok().flatten() {
-                Some(_) => {
-                    // Pre-create the video and get the shareable link
-                    let s3_config = match create_or_get_video(
-                        &app,
-                        false,
-                        None,
-                        Some(project_name.clone()),
-                        None,
-                        inputs.organization_id.clone(),
-                    )
-                    .await
-                    {
-                        Ok(meta) => meta,
-                        Err(AuthedApiError::InvalidAuthentication) => {
-                            return Ok(RecordingAction::InvalidAuthentication);
-                        }
-                        Err(AuthedApiError::UpgradeRequired) => {
-                            return Ok(RecordingAction::UpgradeRequired);
-                        }
-                        Err(err) => {
-                            error!("Error creating instant mode video: {err}");
-                            return Err(err.to_string());
-                        }
-                    };
+        RecordingMode::Instant => match AuthStore::get(&app).ok().flatten() {
+            Some(_) => {
+                // Pre-create the video and get the shareable link
+                let s3_config = match create_or_get_video(
+                    &app,
+                    false,
+                    None,
+                    Some(project_name.clone()),
+                    None,
+                    inputs.organization_id.clone(),
+                )
+                .await
+                {
+                    Ok(meta) => meta,
+                    Err(AuthedApiError::InvalidAuthentication) => {
+                        return Ok(RecordingAction::InvalidAuthentication);
+                    }
+                    Err(AuthedApiError::UpgradeRequired) => {
+                        return Ok(RecordingAction::UpgradeRequired);
+                    }
+                    Err(err) => {
+                        error!("Error creating instant mode video: {err}");
+                        return Err(err.to_string());
+                    }
+                };
 
-                    let link = app.make_app_url(format!("/s/{}", s3_config.id)).await;
-                    info!("Pre-created shareable link: {}", link);
+                let link = app.make_app_url(format!("/s/{}", s3_config.id)).await;
+                info!("Pre-created shareable link: {}", link);
 
-                    Some(VideoUploadInfo {
-                        id: s3_config.id.to_string(),
-                        link: link.clone(),
-                        config: s3_config,
-                    })
-                }
-                // Allow the recording to proceed without error for any signed-in user
-                _ => {
-                    // User is not signed in
-                    return Err("Please sign in to use instant recording".to_string());
-                }
+                Some(VideoUploadInfo {
+                    id: s3_config.id.to_string(),
+                    link: link.clone(),
+                    config: s3_config,
+                })
             }
-        }
+            // Allow the recording to proceed without error for any signed-in user
+            _ => {
+                // User is not signed in
+                return Err("Please sign in to use instant recording".to_string());
+            }
+        },
         RecordingMode::Studio => None,
         RecordingMode::Screenshot => return Err("Use take_screenshot for screenshots".to_string()),
     };
@@ -710,6 +708,7 @@ pub async fn start_recording(
     meta.save_for_project()
         .map_err(|e| format!("Failed to save recording meta: {e}"))?;
 
+    #[cfg(not(target_os = "linux"))]
     match &inputs.capture_target {
         ScreenCaptureTarget::Window { id: _id } => {
             if let Some(show) = inputs
@@ -746,11 +745,41 @@ pub async fn start_recording(
             win.hide().ok();
         }
     }
-    let _ = ShowCapWindow::InProgressRecording { countdown }
-        .show(&app)
-        .await;
+    let target_display_id = inputs.capture_target.display().map(|d| d.id());
 
-    if let Some(window) = CapWindowId::Main.get(&app) {
+    #[cfg(target_os = "linux")]
+    if !matches!(inputs.capture_target, ScreenCaptureTarget::Area { .. })
+        && let Some(camera_window) = CapWindowId::Camera.get(&app)
+        && let Some(display_id) = &target_display_id
+        && let Some(display) = scap_targets::Display::from_id(display_id)
+        && let Some(bounds) = display.raw_handle().logical_bounds()
+    {
+        let camera_size = camera_window.outer_size().unwrap_or_default();
+        let scale = camera_window.scale_factor().unwrap_or(1.0);
+        let logical_width = camera_size.width as f64 / scale;
+        let logical_height = camera_size.height as f64 / scale;
+        let pos_x = bounds.position().x() + bounds.size().width() - logical_width - 100.0;
+        let pos_y = bounds.position().y() + bounds.size().height() - logical_height - 100.0;
+
+        app.state::<crate::CameraWindowPositionGuard>()
+            .ignore_for(1000);
+        let _ = camera_window.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
+    }
+
+    let recording_controls_result = ShowCapWindow::InProgressRecording {
+        countdown,
+        target_display_id,
+    }
+    .show(&app)
+    .await;
+
+    if let Err(e) = &recording_controls_result {
+        tracing::error!("Failed to show recording controls window: {:?}", e);
+    }
+
+    if recording_controls_result.is_ok()
+        && let Some(window) = CapWindowId::Main.get(&app)
+    {
         let _ = general_settings
             .map(|v| v.main_window_recording_start_behaviour)
             .unwrap_or_default()
@@ -787,22 +816,22 @@ pub async fn start_recording(
                 (state.camera_feed.clone(), state.selected_camera_id.clone())
             };
 
-            let camera_lock_result = camera_feed_actor.ask(camera::Lock).await;
+            let camera_lock_result = camera_feed_actor.ask(camera_compat::Lock).await;
 
             let camera_feed_lock = match camera_lock_result {
                 Ok(lock) => Some(lock),
-                Err(SendError::HandlerError(camera::LockFeedError::NoInput)) => {
+                Err(SendError::HandlerError(camera_compat::LockFeedError::NoInput)) => {
                     if let Some(id) = selected_camera_id {
                         info!(
                             "Camera selected but not initialized, initializing: {:?}",
                             id
                         );
                         match camera_feed_actor
-                            .ask(camera::SetInput { id: id.clone() })
+                            .ask(camera_compat::SetInput { id: id.clone() })
                             .await
                         {
                             Ok(fut) => match fut.await {
-                                Ok(_) => match camera_feed_actor.ask(camera::Lock).await {
+                                Ok(_) => match camera_feed_actor.ask(camera_compat::Lock).await {
                                     Ok(lock) => Some(lock),
                                     Err(e) => {
                                         warn!("Failed to lock camera after initialization: {}", e);
@@ -893,6 +922,11 @@ pub async fn start_recording(
                                 builder = builder.with_excluded_windows(excluded_windows.clone());
                             }
 
+                            #[cfg(any(
+                                target_os = "macos",
+                                target_os = "windows",
+                                target_os = "linux"
+                            ))]
                             if let Some(camera_feed) = camera_feed.clone() {
                                 builder = builder.with_camera_feed(camera_feed);
                             }
@@ -915,6 +949,11 @@ pub async fn start_recording(
                             Ok(InProgressRecording::Studio {
                                 handle,
                                 common: common.clone(),
+                                #[cfg(any(
+                                    target_os = "macos",
+                                    target_os = "windows",
+                                    target_os = "linux"
+                                ))]
                                 camera_feed: camera_feed.clone(),
                             })
                         }
@@ -972,6 +1011,11 @@ pub async fn start_recording(
                                 progressive_upload,
                                 video_upload_info,
                                 common: common.clone(),
+                                #[cfg(any(
+                                    target_os = "macos",
+                                    target_os = "windows",
+                                    target_os = "linux"
+                                ))]
                                 camera_feed: camera_feed.clone(),
                             })
                         }
@@ -1524,7 +1568,6 @@ async fn handle_recording_end(
     // Clear current recording, just in case :)
     app.clear_current_recording();
     app.disconnected_inputs.clear();
-    app.camera_in_use = false;
 
     if app.was_camera_only_recording {
         app.was_camera_only_recording = false;
@@ -1581,7 +1624,7 @@ async fn handle_recording_end(
             let _ = v.hide();
         }
         let _ = app.mic_feed.ask(microphone::RemoveInput).await;
-        let _ = app.camera_feed.ask(camera::RemoveInput).await;
+        let _ = app.camera_feed.ask(camera_compat::RemoveInput).await;
         app.selected_mic_label = None;
         app.selected_camera_id = None;
         app.camera_in_use = false;

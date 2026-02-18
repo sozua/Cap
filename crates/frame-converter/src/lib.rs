@@ -185,6 +185,7 @@ pub fn create_converter_with_details(
         config.output_height
     );
 
+    #[allow(unused_mut)]
     let mut fallback_reasons: Vec<String> = Vec::new();
 
     #[cfg(target_os = "macos")]

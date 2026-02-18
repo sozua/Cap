@@ -144,6 +144,8 @@ jobs:
             runner: macos-latest-xlarge
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
     env:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_TEAM: ${{ secrets.TURBO_TEAM }}
@@ -152,7 +154,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - uses: ./.github/actions/install-desktop-deps
+        with:
+          include-gstreamer-plugins: "true"
+          include-fuse: "true"
+
       - name: Create API Key File
+        if: runner.os != 'Linux'
         run: echo "${{ secrets.APPLE_API_KEY_FILE }}" > api.p8
 
       - uses: apple-actions/import-codesign-certs@v2
@@ -297,6 +305,14 @@ jobs:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: |
           sentry-cli debug-files upload -o ${{ env.SENTRY_ORG }} -p ${{ env.SENTRY_PROJECT }} target/${{ matrix.settings.target }}/release/cap_desktop.pdb
+
+      - name: Upload debug symbols to Sentry
+        if: ${{ runner.os == 'Linux' }}
+        shell: bash
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          sentry-cli debug-files upload -o ${{ env.SENTRY_ORG }} -p ${{ env.SENTRY_PROJECT }} target/${{ matrix.settings.target }}/release/cap-desktop
 
   done:
     needs: [draft, build]

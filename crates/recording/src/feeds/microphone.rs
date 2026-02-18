@@ -169,9 +169,9 @@ impl MicrophoneFeed {
                 let device_name_for_log = device.name().ok();
 
                 if let Some(ref name) = device_name_for_log {
-                    info!("Device '{}' available configs:", name);
+                    debug!("Device '{}' available configs:", name);
                     for config in device.supported_input_configs().into_iter().flatten() {
-                        info!(
+                        debug!(
                             "  Format: {:?}, Min rate: {}, Max rate: {}, Sample size: {}",
                             config.sample_format(),
                             config.min_sample_rate().0,
@@ -306,7 +306,35 @@ fn get_usable_device(device: Device) -> Option<(String, Device, SupportedStreamC
             })
         });
 
-    result.and_then(|config| device.name().ok().map(|name| (name, device, config)))
+    result.and_then(|config| {
+        let name = device.name().ok()?;
+
+        #[cfg(not(target_os = "linux"))]
+        if !can_open_device(&device, &config) {
+            debug!(
+                "Device {:?} reports valid config but cannot be opened, skipping",
+                name
+            );
+            return None;
+        }
+
+        Some((name, device, config))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn can_open_device(device: &Device, config: &SupportedStreamConfig) -> bool {
+    let stream_config: cpal::StreamConfig = config.clone().into();
+    let sample_format = config.sample_format();
+
+    let result =
+        device.build_input_stream_raw(&stream_config, sample_format, |_, _| {}, |_| {}, None);
+
+    if let Err(ref e) = result {
+        debug!("Device validation failed: {}", e);
+    }
+
+    result.is_ok()
 }
 
 fn select_sample_rate(config: &SupportedStreamConfigRange) -> cpal::SampleRate {

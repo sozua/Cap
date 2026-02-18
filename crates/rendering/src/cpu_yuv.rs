@@ -1,6 +1,76 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvColorMatrix {
+    Bt601,
+    Bt709,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvRange {
+    Full,
+    Limited,
+}
+
+struct YuvCoefficients {
+    y_mult: i32,
+    cr_r: i32,
+    cb_g: i32,
+    cr_g: i32,
+    cb_b: i32,
+    y_offset: i32,
+}
+
+fn coefficients_for(matrix: YuvColorMatrix, range: YuvRange) -> YuvCoefficients {
+    match (matrix, range) {
+        (YuvColorMatrix::Bt601, YuvRange::Limited) => YuvCoefficients {
+            y_mult: 298,
+            cr_r: 409,
+            cb_g: 100,
+            cr_g: 208,
+            cb_b: 516,
+            y_offset: 16,
+        },
+        (YuvColorMatrix::Bt709, YuvRange::Limited) => YuvCoefficients {
+            y_mult: 298,
+            cr_r: 459,
+            cb_g: 55,
+            cr_g: 136,
+            cb_b: 541,
+            y_offset: 16,
+        },
+        (YuvColorMatrix::Bt601, YuvRange::Full) => YuvCoefficients {
+            y_mult: 256,
+            cr_r: 359,
+            cb_g: 88,
+            cr_g: 183,
+            cb_b: 454,
+            y_offset: 0,
+        },
+        (YuvColorMatrix::Bt709, YuvRange::Full) => YuvCoefficients {
+            y_mult: 256,
+            cr_r: 403,
+            cb_g: 48,
+            cr_g: 120,
+            cb_b: 475,
+            y_offset: 0,
+        },
+    }
+}
+
+#[inline(always)]
+fn yuv_to_rgb(y: i32, u: i32, v: i32, coeffs: &YuvCoefficients) -> (u8, u8, u8) {
+    let c = y - coeffs.y_offset;
+    let d = u - 128;
+    let e = v - 128;
+
+    let r = clamp_u8((coeffs.y_mult * c + coeffs.cr_r * e + 128) >> 8);
+    let g = clamp_u8((coeffs.y_mult * c - coeffs.cb_g * d - coeffs.cr_g * e + 128) >> 8);
+    let b = clamp_u8((coeffs.y_mult * c + coeffs.cb_b * d + 128) >> 8);
+    (r, g, b)
+}
+
 pub struct ConversionProgress {
     pub rows_completed: AtomicUsize,
     pub total_rows: usize,
@@ -41,6 +111,7 @@ pub fn nv12_to_rgba(
     uv_stride: u32,
     output: &mut [u8],
 ) {
+    let coeffs = coefficients_for(YuvColorMatrix::Bt601, YuvRange::Limited);
     let width = width as usize;
     let height = height as usize;
     let y_stride = y_stride as usize;
@@ -59,13 +130,7 @@ pub fn nv12_to_rgba(
             let u = uv_data.get(uv_idx).copied().unwrap_or(128) as i32;
             let v = uv_data.get(uv_idx + 1).copied().unwrap_or(128) as i32;
 
-            let c = y - 16;
-            let d = u - 128;
-            let e = v - 128;
-
-            let r = clamp_u8((298 * c + 409 * e + 128) >> 8);
-            let g = clamp_u8((298 * c - 100 * d - 208 * e + 128) >> 8);
-            let b = clamp_u8((298 * c + 516 * d + 128) >> 8);
+            let (r, g, b) = yuv_to_rgb(y, u, v, &coeffs);
 
             let out_idx = out_row_start + col * 4;
             if out_idx + 3 < output.len() {
@@ -89,6 +154,7 @@ pub fn yuv420p_to_rgba(
     uv_stride: u32,
     output: &mut [u8],
 ) {
+    let coeffs = coefficients_for(YuvColorMatrix::Bt601, YuvRange::Limited);
     let width = width as usize;
     let height = height as usize;
     let y_stride = y_stride as usize;
@@ -107,13 +173,7 @@ pub fn yuv420p_to_rgba(
             let u = u_data.get(uv_idx).copied().unwrap_or(128) as i32;
             let v = v_data.get(uv_idx).copied().unwrap_or(128) as i32;
 
-            let c = y - 16;
-            let d = u - 128;
-            let e = v - 128;
-
-            let r = clamp_u8((298 * c + 409 * e + 128) >> 8);
-            let g = clamp_u8((298 * c - 100 * d - 208 * e + 128) >> 8);
-            let b = clamp_u8((298 * c + 516 * d + 128) >> 8);
+            let (r, g, b) = yuv_to_rgb(y, u, v, &coeffs);
 
             let out_idx = out_row_start + col * 4;
             if out_idx + 3 < output.len() {
@@ -447,15 +507,144 @@ unsafe fn nv12_convert_row_sse2(
     out_row_start: usize,
     output: &mut [u8],
 ) {
-    nv12_convert_row_scalar(
-        y_data,
-        uv_data,
-        width,
-        y_row_start,
-        uv_row_start,
-        out_row_start,
-        output,
-    );
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let coeffs = coefficients_for(YuvColorMatrix::Bt601, YuvRange::Limited);
+
+    unsafe {
+        let y_offset_vec = _mm_set1_epi16(coeffs.y_offset as i16);
+        let uv_sub = _mm_set1_epi16(128);
+        let rounding = _mm_set1_epi32(128);
+        let zero = _mm_setzero_si128();
+        let alpha = _mm_set1_epi8(-1);
+
+        let coeff_r = _mm_set_epi16(
+            coeffs.cr_r as i16,
+            coeffs.y_mult as i16,
+            coeffs.cr_r as i16,
+            coeffs.y_mult as i16,
+            coeffs.cr_r as i16,
+            coeffs.y_mult as i16,
+            coeffs.cr_r as i16,
+            coeffs.y_mult as i16,
+        );
+        let coeff_b = _mm_set_epi16(
+            coeffs.cb_b as i16,
+            coeffs.y_mult as i16,
+            coeffs.cb_b as i16,
+            coeffs.y_mult as i16,
+            coeffs.cb_b as i16,
+            coeffs.y_mult as i16,
+            coeffs.cb_b as i16,
+            coeffs.y_mult as i16,
+        );
+        let coeff_g1 = _mm_set_epi16(
+            -(coeffs.cb_g as i16),
+            coeffs.y_mult as i16,
+            -(coeffs.cb_g as i16),
+            coeffs.y_mult as i16,
+            -(coeffs.cb_g as i16),
+            coeffs.y_mult as i16,
+            -(coeffs.cb_g as i16),
+            coeffs.y_mult as i16,
+        );
+        let neg_cr_g = _mm_set_epi16(
+            0,
+            -(coeffs.cr_g as i16),
+            0,
+            -(coeffs.cr_g as i16),
+            0,
+            -(coeffs.cr_g as i16),
+            0,
+            -(coeffs.cr_g as i16),
+        );
+
+        let chunks = width / 8;
+        let y_ptr = y_data.as_ptr().add(y_row_start);
+        let uv_ptr = uv_data.as_ptr().add(uv_row_start);
+        let out_ptr = output.as_mut_ptr().add(out_row_start);
+
+        for chunk in 0..chunks {
+            let col = chunk * 8;
+
+            let y8 = _mm_loadl_epi64(y_ptr.add(col) as *const __m128i);
+            let y16 = _mm_unpacklo_epi8(y8, zero);
+            let c16 = _mm_sub_epi16(y16, y_offset_vec);
+
+            let uv8 = _mm_loadl_epi64(uv_ptr.add((col / 2) * 2) as *const __m128i);
+            let uv16 = _mm_unpacklo_epi8(uv8, zero);
+
+            let u_expanded = _mm_shufflehi_epi16::<0xA0>(_mm_shufflelo_epi16::<0xA0>(uv16));
+            let v_expanded = _mm_shufflehi_epi16::<0xF5>(_mm_shufflelo_epi16::<0xF5>(uv16));
+
+            let d16 = _mm_sub_epi16(u_expanded, uv_sub);
+            let e16 = _mm_sub_epi16(v_expanded, uv_sub);
+
+            for half in 0..2u8 {
+                let (c4, d4, e4) = if half == 0 {
+                    (c16, d16, e16)
+                } else {
+                    (
+                        _mm_unpackhi_epi64(c16, c16),
+                        _mm_unpackhi_epi64(d16, d16),
+                        _mm_unpackhi_epi64(e16, e16),
+                    )
+                };
+
+                let ce = _mm_unpacklo_epi16(c4, e4);
+                let r_i32 = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(ce, coeff_r), rounding), 8);
+
+                let cd = _mm_unpacklo_epi16(c4, d4);
+                let b_i32 = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(cd, coeff_b), rounding), 8);
+
+                let g_part1 = _mm_madd_epi16(cd, coeff_g1);
+                let e_z = _mm_unpacklo_epi16(e4, zero);
+                let g_part2 = _mm_madd_epi16(e_z, neg_cr_g);
+                let g_i32 =
+                    _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(g_part1, g_part2), rounding), 8);
+
+                let r_i16 = _mm_packs_epi32(r_i32, zero);
+                let g_i16 = _mm_packs_epi32(g_i32, zero);
+                let b_i16 = _mm_packs_epi32(b_i32, zero);
+
+                let r_u8 = _mm_packus_epi16(r_i16, zero);
+                let g_u8 = _mm_packus_epi16(g_i16, zero);
+                let b_u8 = _mm_packus_epi16(b_i16, zero);
+
+                let rg = _mm_unpacklo_epi8(r_u8, g_u8);
+                let ba = _mm_unpacklo_epi8(b_u8, alpha);
+                let rgba = _mm_unpacklo_epi16(rg, ba);
+
+                let pixel_offset = (col + half as usize * 4) * 4;
+                _mm_storeu_si128(out_ptr.add(pixel_offset) as *mut __m128i, rgba);
+            }
+        }
+
+        let remainder_start = chunks * 8;
+        if remainder_start < width {
+            for col in remainder_start..width {
+                let y_idx = y_row_start + col;
+                let uv_idx = uv_row_start + (col / 2) * 2;
+
+                let y = y_data.get(y_idx).copied().unwrap_or(0) as i32;
+                let u = uv_data.get(uv_idx).copied().unwrap_or(128) as i32;
+                let v = uv_data.get(uv_idx + 1).copied().unwrap_or(128) as i32;
+
+                let (r, g, b) = yuv_to_rgb(y, u, v, &coeffs);
+
+                let out_idx = out_row_start + col * 4;
+                if out_idx + 3 < output.len() {
+                    output[out_idx] = r;
+                    output[out_idx + 1] = g;
+                    output[out_idx + 2] = b;
+                    output[out_idx + 3] = 255;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
@@ -468,6 +657,7 @@ fn nv12_convert_row_scalar(
     out_row_start: usize,
     output: &mut [u8],
 ) {
+    let coeffs = coefficients_for(YuvColorMatrix::Bt601, YuvRange::Limited);
     for col in 0..width {
         let y_idx = y_row_start + col;
         let uv_idx = uv_row_start + (col / 2) * 2;
@@ -476,13 +666,7 @@ fn nv12_convert_row_scalar(
         let u = uv_data.get(uv_idx).copied().unwrap_or(128) as i32;
         let v = uv_data.get(uv_idx + 1).copied().unwrap_or(128) as i32;
 
-        let c = y - 16;
-        let d = u - 128;
-        let e = v - 128;
-
-        let r = clamp_u8((298 * c + 409 * e + 128) >> 8);
-        let g = clamp_u8((298 * c - 100 * d - 208 * e + 128) >> 8);
-        let b = clamp_u8((298 * c + 516 * d + 128) >> 8);
+        let (r, g, b) = yuv_to_rgb(y, u, v, &coeffs);
 
         let out_idx = out_row_start + col * 4;
         if out_idx + 3 < output.len() {
@@ -826,16 +1010,150 @@ unsafe fn yuv420p_convert_row_sse2(
     out_row_start: usize,
     output: &mut [u8],
 ) {
-    yuv420p_convert_row_scalar(
-        y_data,
-        u_data,
-        v_data,
-        width,
-        y_row_start,
-        uv_row_start,
-        out_row_start,
-        output,
-    );
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    let coeffs = coefficients_for(YuvColorMatrix::Bt601, YuvRange::Limited);
+
+    unsafe {
+        let y_offset_vec = _mm_set1_epi16(coeffs.y_offset as i16);
+        let uv_sub = _mm_set1_epi16(128);
+        let rounding = _mm_set1_epi32(128);
+        let zero = _mm_setzero_si128();
+        let alpha = _mm_set1_epi8(-1);
+
+        let coeff_r = _mm_set_epi16(
+            coeffs.cr_r as i16,
+            coeffs.y_mult as i16,
+            coeffs.cr_r as i16,
+            coeffs.y_mult as i16,
+            coeffs.cr_r as i16,
+            coeffs.y_mult as i16,
+            coeffs.cr_r as i16,
+            coeffs.y_mult as i16,
+        );
+        let coeff_b = _mm_set_epi16(
+            coeffs.cb_b as i16,
+            coeffs.y_mult as i16,
+            coeffs.cb_b as i16,
+            coeffs.y_mult as i16,
+            coeffs.cb_b as i16,
+            coeffs.y_mult as i16,
+            coeffs.cb_b as i16,
+            coeffs.y_mult as i16,
+        );
+        let coeff_g1 = _mm_set_epi16(
+            -(coeffs.cb_g as i16),
+            coeffs.y_mult as i16,
+            -(coeffs.cb_g as i16),
+            coeffs.y_mult as i16,
+            -(coeffs.cb_g as i16),
+            coeffs.y_mult as i16,
+            -(coeffs.cb_g as i16),
+            coeffs.y_mult as i16,
+        );
+        let neg_cr_g = _mm_set_epi16(
+            0,
+            -(coeffs.cr_g as i16),
+            0,
+            -(coeffs.cr_g as i16),
+            0,
+            -(coeffs.cr_g as i16),
+            0,
+            -(coeffs.cr_g as i16),
+        );
+
+        let chunks = width / 8;
+        let y_ptr = y_data.as_ptr().add(y_row_start);
+        let u_ptr = u_data.as_ptr().add(uv_row_start);
+        let v_ptr = v_data.as_ptr().add(uv_row_start);
+        let out_ptr = output.as_mut_ptr().add(out_row_start);
+
+        for chunk in 0..chunks {
+            let col = chunk * 8;
+
+            let y8 = _mm_loadl_epi64(y_ptr.add(col) as *const __m128i);
+            let y16 = _mm_unpacklo_epi8(y8, zero);
+            let c16 = _mm_sub_epi16(y16, y_offset_vec);
+
+            let u4_raw =
+                _mm_cvtsi32_si128(std::ptr::read_unaligned(u_ptr.add(col / 2) as *const i32));
+            let v4_raw =
+                _mm_cvtsi32_si128(std::ptr::read_unaligned(v_ptr.add(col / 2) as *const i32));
+
+            let u16_raw = _mm_unpacklo_epi8(u4_raw, zero);
+            let v16_raw = _mm_unpacklo_epi8(v4_raw, zero);
+
+            let u_expanded = _mm_unpacklo_epi16(u16_raw, u16_raw);
+            let v_expanded = _mm_unpacklo_epi16(v16_raw, v16_raw);
+
+            let d16 = _mm_sub_epi16(u_expanded, uv_sub);
+            let e16 = _mm_sub_epi16(v_expanded, uv_sub);
+
+            for half in 0..2u8 {
+                let (c4, d4, e4) = if half == 0 {
+                    (c16, d16, e16)
+                } else {
+                    (
+                        _mm_unpackhi_epi64(c16, c16),
+                        _mm_unpackhi_epi64(d16, d16),
+                        _mm_unpackhi_epi64(e16, e16),
+                    )
+                };
+
+                let ce = _mm_unpacklo_epi16(c4, e4);
+                let r_i32 = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(ce, coeff_r), rounding), 8);
+
+                let cd = _mm_unpacklo_epi16(c4, d4);
+                let b_i32 = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(cd, coeff_b), rounding), 8);
+
+                let g_part1 = _mm_madd_epi16(cd, coeff_g1);
+                let e_z = _mm_unpacklo_epi16(e4, zero);
+                let g_part2 = _mm_madd_epi16(e_z, neg_cr_g);
+                let g_i32 =
+                    _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(g_part1, g_part2), rounding), 8);
+
+                let r_i16 = _mm_packs_epi32(r_i32, zero);
+                let g_i16 = _mm_packs_epi32(g_i32, zero);
+                let b_i16 = _mm_packs_epi32(b_i32, zero);
+
+                let r_u8 = _mm_packus_epi16(r_i16, zero);
+                let g_u8 = _mm_packus_epi16(g_i16, zero);
+                let b_u8 = _mm_packus_epi16(b_i16, zero);
+
+                let rg = _mm_unpacklo_epi8(r_u8, g_u8);
+                let ba = _mm_unpacklo_epi8(b_u8, alpha);
+                let rgba = _mm_unpacklo_epi16(rg, ba);
+
+                let pixel_offset = (col + half as usize * 4) * 4;
+                _mm_storeu_si128(out_ptr.add(pixel_offset) as *mut __m128i, rgba);
+            }
+        }
+
+        let remainder_start = chunks * 8;
+        if remainder_start < width {
+            for col in remainder_start..width {
+                let y_idx = y_row_start + col;
+                let uv_idx = uv_row_start + (col / 2);
+
+                let y = y_data.get(y_idx).copied().unwrap_or(0) as i32;
+                let u = u_data.get(uv_idx).copied().unwrap_or(128) as i32;
+                let v = v_data.get(uv_idx).copied().unwrap_or(128) as i32;
+
+                let (r, g, b) = yuv_to_rgb(y, u, v, &coeffs);
+
+                let out_idx = out_row_start + col * 4;
+                if out_idx + 3 < output.len() {
+                    output[out_idx] = r;
+                    output[out_idx + 1] = g;
+                    output[out_idx + 2] = b;
+                    output[out_idx + 3] = 255;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
@@ -850,6 +1168,7 @@ fn yuv420p_convert_row_scalar(
     out_row_start: usize,
     output: &mut [u8],
 ) {
+    let coeffs = coefficients_for(YuvColorMatrix::Bt601, YuvRange::Limited);
     for col in 0..width {
         let y_idx = y_row_start + col;
         let uv_idx = uv_row_start + (col / 2);
@@ -858,13 +1177,7 @@ fn yuv420p_convert_row_scalar(
         let u = u_data.get(uv_idx).copied().unwrap_or(128) as i32;
         let v = v_data.get(uv_idx).copied().unwrap_or(128) as i32;
 
-        let c = y - 16;
-        let d = u - 128;
-        let e = v - 128;
-
-        let r = clamp_u8((298 * c + 409 * e + 128) >> 8);
-        let g = clamp_u8((298 * c - 100 * d - 208 * e + 128) >> 8);
-        let b = clamp_u8((298 * c + 516 * d + 128) >> 8);
+        let (r, g, b) = yuv_to_rgb(y, u, v, &coeffs);
 
         let out_idx = out_row_start + col * 4;
         if out_idx + 3 < output.len() {

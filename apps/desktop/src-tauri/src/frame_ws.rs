@@ -1,11 +1,6 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
-
-static TOTAL_BYTES_SENT: AtomicU64 = AtomicU64::new(0);
-static TOTAL_FRAMES_SENT: AtomicU32 = AtomicU32::new(0);
-static LAST_LOG_TIME: AtomicU64 = AtomicU64::new(0);
 
 const NV12_FORMAT_MAGIC: u32 = 0x4e563132;
 
@@ -138,11 +133,11 @@ pub async fn create_watch_frame_ws(
                 let borrowed = camera_rx.borrow();
                 borrowed.as_deref().map(pack_ws_frame_ref)
             };
-            if let Some(packed) = packed {
-                if let Err(e) = socket.send(Message::Binary(packed)).await {
-                    tracing::error!("Failed to send initial frame to socket: {:?}", e);
-                    return;
-                }
+            if let Some(packed) = packed
+                && let Err(e) = socket.send(Message::Binary(packed)).await
+            {
+                tracing::error!("Failed to send initial frame to socket: {:?}", e);
+                return;
             }
         }
 
@@ -164,41 +159,11 @@ pub async fn create_watch_frame_ws(
                 _ = camera_rx.changed() => {
                     let frame_arc = camera_rx.borrow_and_update().clone();
                     if let Some(ref frame) = frame_arc {
-                        let width = frame.width;
-                        let height = frame.height;
-                        let format_label = match frame.format {
-                            WSFrameFormat::Nv12 => "NV12",
-                            WSFrameFormat::Rgba => "RGBA",
-                        };
-
                         let packed = pack_ws_frame_ref(frame);
-                        let packed_len = packed.len();
 
-                        match socket.send(Message::Binary(packed)).await {
-                            Ok(()) => {
-                                TOTAL_BYTES_SENT.fetch_add(packed_len as u64, Ordering::Relaxed);
-                                TOTAL_FRAMES_SENT.fetch_add(1, Ordering::Relaxed);
-                                let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-                                let last_log = LAST_LOG_TIME.load(Ordering::Relaxed);
-                                if now_ms - last_log > 2000 {
-                                    LAST_LOG_TIME.store(now_ms, Ordering::Relaxed);
-                                    let total_bytes = TOTAL_BYTES_SENT.swap(0, Ordering::Relaxed);
-                                    let total_frames = TOTAL_FRAMES_SENT.swap(0, Ordering::Relaxed);
-                                    let mb_per_sec = total_bytes as f64 / 1_000_000.0 / 2.0;
-                                    tracing::info!(
-                                        fps = total_frames / 2,
-                                        mb_per_sec = format!("{:.1}", mb_per_sec),
-                                        avg_kb = format!("{:.1}", (total_bytes as f64 / total_frames.max(1) as f64) / 1024.0),
-                                        dims = format!("{}x{}", width, height),
-                                        format = format_label,
-                                        "WS frame stats"
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!("Failed to send frame to socket: {:?}", e);
-                                break;
-                            }
+                        if let Err(e) = socket.send(Message::Binary(packed)).await {
+                            tracing::error!("Failed to send frame to socket: {:?}", e);
+                            break;
                         }
                     }
                 }
@@ -265,9 +230,7 @@ pub async fn create_frame_ws(frame_tx: broadcast::Sender<WSFrame>) -> (u16, Canc
                             tracing::info!("WebSocket closed");
                             break;
                         }
-                        Some(Ok(_)) => {
-                             tracing::info!("Received message from socket (ignoring)");
-                        }
+                        Some(Ok(_)) => {}
                         Some(Err(e)) => {
                             tracing::error!("WebSocket error: {:?}", e);
                             break;

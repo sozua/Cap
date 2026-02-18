@@ -1,4 +1,3 @@
-import { CheckMenuItem, Menu, PredefinedMenuItem } from "@tauri-apps/api/menu";
 import { cx } from "cva";
 import {
 	type Component,
@@ -123,17 +122,31 @@ export function MicrophoneSelectBase(props: {
 		props.permissions?.microphone === "granted" ||
 		props.permissions?.microphone === "notNeeded";
 
-	type Option = { name: string };
+	const getDefaultMicrophone = () => {
+		if (!props.options || props.options.length === 0) return null;
+		return props.options.find((name) => name === "default") ?? props.options[0];
+	};
 
-	const handleMicrophoneChange = async (item: Option | null) => {
+	const handleMicrophoneToggle = async (enable: boolean) => {
 		if (!props.options) return;
-		props.onChange(item ? item.name : null);
-		if (!item) setDbs();
 
-		trackEvent("microphone_selected", {
-			microphone_name: item?.name ?? null,
-			enabled: !!item,
-		});
+		if (enable) {
+			const defaultMic = getDefaultMicrophone();
+			if (defaultMic) {
+				props.onChange(defaultMic);
+				trackEvent("microphone_selected", {
+					microphone_name: defaultMic,
+					enabled: true,
+				});
+			}
+		} else {
+			props.onChange(null);
+			setDbs();
+			trackEvent("microphone_selected", {
+				microphone_name: null,
+				enabled: false,
+			});
+		}
 	};
 
 	createTauriEventListener(events.audioInputLevelChange, (dbs) => {
@@ -156,25 +169,7 @@ export function MicrophoneSelectBase(props: {
 						return;
 					}
 
-					Promise.all([
-						CheckMenuItem.new({
-							text: NO_MICROPHONE,
-							checked: props.value === null,
-							action: () => handleMicrophoneChange(null),
-						}),
-						PredefinedMenuItem.new({ item: "Separator" }),
-						...(props.options ?? []).map((name) =>
-							CheckMenuItem.new({
-								text: name,
-								checked: name === props.value,
-								action: () => handleMicrophoneChange({ name: name }),
-							}),
-						),
-					])
-						.then((items) => Menu.new({ items }))
-						.then((m) => {
-							m.popup();
-						});
+					handleMicrophoneToggle(props.value === null);
 				}}
 			>
 				<Show when={props.value !== null && dbs()}>
@@ -190,7 +185,7 @@ export function MicrophoneSelectBase(props: {
 				</Show>
 				<IconCapMicrophone class={props.iconClass} />
 				<p class="flex-1 text-sm text-left truncate">
-					{props.value ?? NO_MICROPHONE}
+					{props.value ? "Microphone" : NO_MICROPHONE}
 				</p>
 				<TargetSelectInfoPill
 					PillComponent={props.PillComponent}
@@ -200,10 +195,12 @@ export function MicrophoneSelectBase(props: {
 						requestPermission("microphone", props.permissions?.microphone)
 					}
 					onClick={(e) => {
-						if (props.value !== null) {
-							e.stopPropagation();
-							props.onChange(null);
+						e.stopPropagation();
+						if (!permissionGranted()) {
+							requestPermission("microphone", props.permissions?.microphone);
+							return;
 						}
+						handleMicrophoneToggle(props.value === null);
 					}}
 				/>
 			</button>

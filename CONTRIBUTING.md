@@ -56,7 +56,48 @@ you will need to grant permissions to it instead of `Cap - Development.app`.
 #### Where are my recordings stored?
 
 You can find your recordings at `~/Library/Application Support/so.cap.desktop.dev/recordings` on macOS,
-and `%programfiles%/so.cap.desktop.dev/recordings` on Windows.
+`%programfiles%/so.cap.desktop.dev/recordings` on Windows,
+and `~/.local/share/so.cap.desktop.dev/recordings` on Linux.
+
+#### Linux Requirements
+
+On Linux, Cap uses **XDG Desktop Portal** with **PipeWire** for screen capture. **This requires a Wayland session** - portal-based screen capture does not work on X11.
+
+##### Supported Environments (Wayland only)
+
+| Desktop Environment | Install Command |
+|---------------------|-----------------|
+| **GNOME (Wayland)** | `sudo apt install xdg-desktop-portal-gnome` |
+| **KDE Plasma (Wayland)** | `sudo apt install xdg-desktop-portal-kde` |
+| **Sway, Hyprland, River** (wlroots-based) | `sudo apt install xdg-desktop-portal-wlr` |
+
+After installing, restart the portal service:
+
+```bash
+systemctl --user restart xdg-desktop-portal
+```
+
+##### X11 Users (i3, XFCE, etc.)
+
+**Portal-based screen capture is NOT supported on X11.** If you're using an X11 window manager like i3, you have two options:
+
+1. **Switch to Sway** (recommended) - Sway is an i3-compatible Wayland compositor:
+   ```bash
+   sudo apt install sway xdg-desktop-portal-wlr
+   ```
+   Log out and select "Sway" as your session. Your i3 config will mostly work with minor adjustments.
+
+2. **Wait for X11 support** - Native X11 screen capture support may be added in a future release.
+
+##### Troubleshooting
+
+- **"Portal error: A portal frontend implementing org.freedesktop.portal.ScreenCast was not found"**
+  - You're likely on X11. Check with: `echo $XDG_SESSION_TYPE`
+  - If it says "x11", switch to a Wayland session.
+
+- **Make sure PipeWire is running:** `systemctl --user status pipewire`
+
+- **Verify portal is active:** `systemctl --user status xdg-desktop-portal`
 
 ### `@cap/web` (cap.so website)
 

@@ -10,7 +10,7 @@
     <br />
     <br />
     <b>Downloads for </b>
-		<a href="https://cap.so/download">macOS & Windows</a>
+		<a href="https://cap.so/download">macOS, Windows & Linux</a>
     <br />
   </p>
 </p>

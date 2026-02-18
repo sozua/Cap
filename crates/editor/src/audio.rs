@@ -399,6 +399,7 @@ impl AudioResampler {
 
         let mut options = Dictionary::new();
         options.set("filter_size", "128");
+        #[cfg(not(target_os = "linux"))]
         options.set("cutoff", "0.97");
 
         let context = resampling::Context::get_with(

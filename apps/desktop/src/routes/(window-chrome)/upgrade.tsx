@@ -141,24 +141,24 @@ export default function Page() {
 	//       console.log("In dev mode, ignoring deep link");
 	//       return;
 	//     }
-
+	//
 	//     for (const url of urls) {
 	//       if (!url.includes("token=")) {
 	//         console.log("URL does not contain token, skipping");
 	//         return;
 	//       }
-
+	//
 	//       console.log("Processing auth URL");
 	//       const urlObject = new URL(url);
 	//       const token = urlObject.searchParams.get("token");
 	//       const user_id = urlObject.searchParams.get("user_id");
 	//       const expires = Number(urlObject.searchParams.get("expires"));
-
+	//
 	//       if (!token || !expires || !user_id) {
 	//         console.error("Invalid signin params");
 	//         throw new Error("Invalid signin params");
 	//       }
-
+	//
 	//       console.log("Setting auth store with new credentials");
 	//       const existingAuth = await authStore.get();
 	//       await authStore.set({
@@ -172,18 +172,18 @@ export default function Page() {
 	//           manual: existingAuth?.plan?.manual ?? false,
 	//         },
 	//       });
-
+	//
 	//       console.log("Identifying user in analytics");
 	//       identifyUser(user_id);
 	//       console.log("Tracking sign in event");
 	//       trackEvent("user_signed_in", { platform: "desktop" });
-
+	//
 	//       console.log("Reopening upgrade window");
 	//       await commands.showWindow("Upgrade");
-
+	//
 	//       console.log("Waiting for window to be ready");
 	//       await new Promise((resolve) => setTimeout(resolve, 500));
-
+	//
 	//       console.log("Getting upgrade window reference");
 	//       const upgradeWindow = await Window.getByLabel("upgrade");
 	//       if (upgradeWindow) {
@@ -195,14 +195,14 @@ export default function Page() {
 	//           console.error("Failed to focus upgrade window:", e);
 	//         }
 	//       }
-
+	//
 	//       console.log("Getting checkout URL");
 	//       const planId = getProPlanId(isProAnnual() ? "yearly" : "monthly");
 	//       const response = await apiClient.desktop.getProSubscribeURL({
 	//         body: { priceId: planId },
 	//         headers: await protectedHeaders(),
 	//       });
-
+	//
 	//       if (response.status === 200) {
 	//         console.log("Opening checkout URL in external browser");
 	//         commands.openExternalLink(response.body.url);
@@ -213,12 +213,12 @@ export default function Page() {
 	//       }
 	//     }
 	//   });
-
+	//
 	//   onCleanup(() => {
 	//     console.log("Cleaning up deep link listener");
 	//     unsubscribeDeepLink();
 	//   });
-
+	//
 	//   console.log("Setting up upgrade status check interval");
 	//   const interval = setInterval(async () => {
 	//     console.log("Checking upgrade status");

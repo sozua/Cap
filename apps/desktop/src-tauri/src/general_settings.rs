@@ -264,9 +264,7 @@ impl GeneralSettingsStore {
 }
 
 pub fn init(app: &AppHandle) {
-    println!("Initializing GeneralSettingsStore");
-
-    let store = match GeneralSettingsStore::get(app) {
+    let mut store = match GeneralSettingsStore::get(app) {
         Ok(Some(store)) => store,
         Ok(None) => GeneralSettingsStore::default(),
         Err(e) => {
@@ -275,11 +273,17 @@ pub fn init(app: &AppHandle) {
         }
     };
 
+    #[cfg(target_os = "linux")]
+    {
+        if store.enable_native_camera_preview {
+            tracing::info!("Linux: Disabling native camera preview (not yet implemented)");
+            store.enable_native_camera_preview = false;
+        }
+    }
+
     if let Err(e) = store.save(app) {
         error!("Failed to save general settings: {}", e);
     }
-
-    println!("GeneralSettingsState managed");
 }
 
 #[tauri::command]

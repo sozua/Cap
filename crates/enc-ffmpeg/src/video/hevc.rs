@@ -431,9 +431,9 @@ fn get_encoder_priority() -> &'static [&'static str] {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
     {
-        &["libx265"]
+        &["hevc_vaapi", "hevc_nvenc", "hevc_qsv", "libx265"]
     }
 }
 
@@ -490,6 +490,10 @@ fn get_codec_and_options(
                 options.set("hw_encoding", "true");
                 options.set("scenario", "4");
                 options.set("quality", "1");
+                options.set("g", &keyframe_interval_str);
+            }
+            "hevc_vaapi" => {
+                options.set("rc_mode", "VBR");
                 options.set("g", &keyframe_interval_str);
             }
             "libx265" => {

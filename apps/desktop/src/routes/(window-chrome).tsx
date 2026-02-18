@@ -18,7 +18,6 @@ export default function (props: RouteSectionProps) {
 	let unlistenResize: UnlistenFn | undefined;
 
 	onMount(async () => {
-		console.log("window chrome mounted");
 		unlistenResize = await initializeTitlebar();
 		const capContext = (window as any).__CAP__;
 		const hasInitialTargetMode = capContext?.initialTargetMode != null;
@@ -42,36 +41,11 @@ export default function (props: RouteSectionProps) {
 			>
 				<Header />
 
-				{/* breaks sometimes */}
-				{/* <Transition
-        mode="outin"
-        enterActiveClass="transition-opacity duration-100"
-        exitActiveClass="transition-opacity duration-100"
-        enterClass="opacity-0"
-        exitToClass="opacity-0"
-        > */}
-				<Suspense
-					fallback={
-						(() => {
-							console.log("Outer window chrome suspense fallback");
-							return <AbsoluteInsetLoader />;
-						}) as any
-					}
-				>
+				<Suspense fallback={<AbsoluteInsetLoader />}>
 					<Inner>
-						{/* prevents flicker idk */}
-						<Suspense
-							fallback={
-								(() => {
-									console.log("Inner window chrome suspense fallback");
-								}) as any
-							}
-						>
-							{props.children}
-						</Suspense>
+						<Suspense>{props.children}</Suspense>
 					</Inner>
 				</Suspense>
-				{/* </Transition> */}
 			</div>
 		</WindowChromeContext>
 	);
@@ -80,14 +54,16 @@ export default function (props: RouteSectionProps) {
 function Header() {
 	const ctx = useWindowChromeContext()!;
 
-	const isWindows = ostype() === "windows";
-	const isMacOS = ostype() === "macos";
+	const os = ostype();
+	const isWindows = os === "windows";
+	const isMacOS = os === "macos";
 
 	return (
 		<header
 			class={cx(
-				"flex items-center h-9 select-none shrink-0 bg-gray-2",
+				"flex items-center space-x-1 h-9 select-none shrink-0 bg-gray-2",
 				isWindows ? "flex-row" : "flex-row-reverse",
+				isMacOS && "pl-[4.2rem]",
 			)}
 			data-tauri-drag-region
 		>

@@ -92,6 +92,10 @@ cap-camera-windows = { path = "../camera-windows" }
 scap-direct3d = { path = "../scap-direct3d" }
 scap-cpal = { path = "../scap-cpal" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+scap-pipewire = { path = "../scap-pipewire" }
+x11rb = { version = "0.13", features = ["xfixes"] }
+
 [dev-dependencies]
 tempfile = "3.20.0"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }

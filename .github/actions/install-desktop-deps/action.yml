@@ -1,21 +1,52 @@
 name: Install desktop-specific dependencies
 description: Installs desktop-specific dependencies for the current platform
+inputs:
+  include-gstreamer-plugins:
+    description: Install GStreamer runtime plugins (needed for builds, not just compilation)
+    required: false
+    default: "false"
+  include-fuse:
+    description: Install libfuse2 (needed for AppImage bundling)
+    required: false
+    default: "false"
 runs:
   using: "composite"
   steps:
-    - name: install dependencies (ubuntu only)
-      if: ${{ runner.os == 'Linux' }}
+    - name: Install Linux dependencies
+      if: runner.os == 'Linux'
       shell: bash
       run: |
-        sudo apt update
-        sudo apt install libwebkit2gtk-4.1-dev \
-          build-essential \
-          curl \
-          wget \
-          file \
-          libxdo-dev \
-          libssl-dev \
+        sudo apt-get update
+        sudo apt-get install -y \
+          libwebkit2gtk-4.1-dev \
+          libgtk-3-dev \
           libayatana-appindicator3-dev \
           librsvg2-dev \
           libpipewire-0.3-dev \
-          ffmpeg clang libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev pkg-config libasound2-dev
+          libpulse-dev \
+          libgstreamer1.0-dev \
+          libgstreamer-plugins-base1.0-dev \
+          libv4l-dev \
+          libxdo-dev \
+          libxcb-randr0-dev \
+          libxcb-shm0-dev \
+          libxcb-xfixes0-dev \
+          libx11-dev \
+          libdbus-1-dev \
+          libasound2-dev \
+          clang \
+          nasm
+
+    - name: Install GStreamer runtime plugins
+      if: runner.os == 'Linux' && inputs.include-gstreamer-plugins == 'true'
+      shell: bash
+      run: |
+        sudo apt-get install -y \
+          gstreamer1.0-plugins-good \
+          gstreamer1.0-plugins-bad \
+          gstreamer1.0-plugins-ugly
+
+    - name: Install libfuse2
+      if: runner.os == 'Linux' && inputs.include-fuse == 'true'
+      shell: bash
+      run: sudo apt-get install -y libfuse2

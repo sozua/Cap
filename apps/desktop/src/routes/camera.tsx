@@ -96,6 +96,8 @@ async function centerCurrentWindow() {
 
 export default function () {
 	document.documentElement.classList.toggle("dark", true);
+	document.documentElement.setAttribute("data-transparent-window", "true");
+	document.body.style.background = "transparent";
 
 	const generalSettings = generalSettingsStore.createQuery();
 	const isNativePreviewEnabled =
@@ -546,7 +548,9 @@ function LegacyCameraPreviewPage(props: { disconnected: Accessor<boolean> }) {
 		}
 
 		const ctx = cameraCanvasRef?.getContext("2d");
-		ctx?.putImageData(imageData.data, 0, 0);
+		if (ctx) {
+			ctx.putImageData(imageData.data, 0, 0);
+		}
 	}
 
 	const { cameraWsPort } = window.__CAP__;

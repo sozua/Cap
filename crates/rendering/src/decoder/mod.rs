@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::oneshot;
-use tracing::info;
+use tracing::{debug, info};
 
 #[cfg(target_os = "macos")]
 mod avassetreader;
@@ -473,11 +473,17 @@ impl AsyncVideoDecoderHandle {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let adjusted_time = self.get_time(time);
 
+        debug!(time, adjusted_time, "Decoder: get_frame request starting");
+
         if self
             .sender
             .send(VideoDecoderMessage::GetFrame(adjusted_time, tx))
             .is_err()
         {
+            debug!(
+                adjusted_time,
+                "Decoder: failed to send frame request - channel closed"
+            );
             return None;
         }
 

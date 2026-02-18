@@ -12,12 +12,14 @@ use crate::{
         MakeCapturePipeline, ScreenCaptureMethod, Stop, target_to_display_and_crop,
     },
     cursor::{CursorActor, Cursors, spawn_cursor_recorder},
-    feeds::{camera::CameraFeedLock, microphone::MicrophoneFeedLock},
+    feeds::microphone::MicrophoneFeedLock,
     ffmpeg::{FragmentedAudioMuxer, FragmentedAudioMuxerConfig, OggMuxer},
     output_pipeline::{DoneFut, FinishedOutputPipeline, OutputPipeline, PipelineDoneError},
     screen_capture::ScreenCaptureConfig,
     sources::{self, screen_capture},
 };
+
+use crate::feeds::camera::CameraFeedLock;
 
 #[cfg(windows)]
 use crate::output_pipeline::{
@@ -980,16 +982,6 @@ async fn create_segment_pipeline(
 
     trace!("preparing segment pipeline {index}");
 
-    #[cfg(target_os = "macos")]
-    let shared_pause_state = if fragmented {
-        Some(SharedPauseState::new(Arc::new(
-            std::sync::atomic::AtomicBool::new(false),
-        )))
-    } else {
-        None
-    };
-
-    #[cfg(windows)]
     let shared_pause_state = if fragmented {
         Some(SharedPauseState::new(Arc::new(
             std::sync::atomic::AtomicBool::new(false),
@@ -1003,38 +995,65 @@ async fn create_segment_pipeline(
         screen_capture::ScreenCaptureTarget::CameraOnly
     );
 
-    let (screen, system_audio, cursor_display) = if camera_only {
-        let camera_feed = base_inputs.camera_feed.clone().ok_or_else(|| {
-            anyhow!(
-                "Camera-only recording requires a camera, but no camera is currently available. \
-                Please select a camera in the recording settings before starting. \
-                If you have already selected a camera, it may have been disconnected or \
-                failed to initialize. Try reconnecting your camera or selecting a different one."
-            )
-        })?;
+    #[cfg(target_os = "linux")]
+    if camera_only {
+        bail!("Camera-only recording is not yet supported on Linux");
+    }
 
+    let (screen, system_audio, cursor_display) = if camera_only {
         #[cfg(target_os = "macos")]
-        let screen = OutputPipeline::builder(screen_output_path.clone())
-            .with_video::<sources::NativeCamera>(camera_feed.clone())
-            .with_timestamps(start_time)
-            .build::<AVFoundationCameraMuxer>(AVFoundationCameraMuxerConfig::default())
-            .instrument(error_span!("screen-out"))
-            .await
-            .context("camera-only screen pipeline setup")?;
+        {
+            let camera_feed = base_inputs.camera_feed.clone().ok_or_else(|| {
+                anyhow!(
+                    "Camera-only recording requires a camera, but no camera is currently available. \
+                    Please select a camera in the recording settings before starting. \
+                    If you have already selected a camera, it may have been disconnected or \
+                    failed to initialize. Try reconnecting your camera or selecting a different one."
+                )
+            })?;
+
+            let screen = OutputPipeline::builder(screen_output_path.clone())
+                .with_video::<sources::NativeCamera>(camera_feed.clone())
+                .with_timestamps(start_time)
+                .build::<AVFoundationCameraMuxer>(AVFoundationCameraMuxerConfig::default())
+                .instrument(error_span!("screen-out"))
+                .await
+                .context("camera-only screen pipeline setup")?;
+
+            let system_audio: Option<screen_capture::SystemAudioSourceConfig> = None;
+            let cursor_display: Option<scap_targets::Display> = None;
+            (screen, system_audio, cursor_display)
+        }
 
         #[cfg(windows)]
-        let screen = OutputPipeline::builder(screen_output_path.clone())
-            .with_video::<sources::NativeCamera>(camera_feed.clone())
-            .with_timestamps(start_time)
-            .build::<WindowsCameraMuxer>(WindowsCameraMuxerConfig {
-                encoder_preferences: encoder_preferences.clone(),
-                ..Default::default()
-            })
-            .instrument(error_span!("screen-out"))
-            .await
-            .context("camera-only screen pipeline setup")?;
+        {
+            let camera_feed = base_inputs.camera_feed.clone().ok_or_else(|| {
+                anyhow!(
+                    "Camera-only recording requires a camera, but no camera is currently available. \
+                    Please select a camera in the recording settings before starting. \
+                    If you have already selected a camera, it may have been disconnected or \
+                    failed to initialize. Try reconnecting your camera or selecting a different one."
+                )
+            })?;
 
-        (screen, None, None)
+            let screen = OutputPipeline::builder(screen_output_path.clone())
+                .with_video::<sources::NativeCamera>(camera_feed.clone())
+                .with_timestamps(start_time)
+                .build::<WindowsCameraMuxer>(WindowsCameraMuxerConfig {
+                    encoder_preferences: encoder_preferences.clone(),
+                    ..Default::default()
+                })
+                .instrument(error_span!("screen-out"))
+                .await
+                .context("camera-only screen pipeline setup")?;
+
+            let system_audio: Option<screen_capture::SystemAudioSourceConfig> = None;
+            let cursor_display: Option<scap_targets::Display> = None;
+            (screen, system_audio, cursor_display)
+        }
+
+        #[cfg(target_os = "linux")]
+        unreachable!()
     } else {
         let capture_target = base_inputs.capture_target.clone();
 
@@ -1149,6 +1168,9 @@ async fn create_segment_pipeline(
         None
     };
 
+    #[cfg(target_os = "linux")]
+    let camera: Option<OutputPipeline> = None;
+
     let microphone = if let Some(mic_feed) = base_inputs.mic_feed {
         let pipeline = if fragmented {
             let output_path = dir.join("audio-input.m4a");
@@ -1196,6 +1218,9 @@ async fn create_segment_pipeline(
     } else {
         None
     };
+
+    #[cfg(target_os = "linux")]
+    let custom_cursor_capture = custom_cursor_capture && scap_pipewire::is_x11_session();
 
     let cursor = if camera_only {
         None

@@ -137,17 +137,7 @@ function Inner() {
 							if (location.pathname !== "/camera") currentWindow.show();
 						});
 
-						return (
-							<Suspense
-								fallback={
-									(() => {
-										console.log("Root suspense fallback showing");
-									}) as any
-								}
-							>
-								{props.children}
-							</Suspense>
-						);
+						return <Suspense>{props.children}</Suspense>;
 					}}
 				>
 					<Route path="/" component={WindowChromeLayout}>

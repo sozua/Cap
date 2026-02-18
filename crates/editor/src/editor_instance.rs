@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, info, trace, warn};
 
 fn get_video_duration_fallback(path: &Path) -> Option<f64> {
     tracing::debug!("get_video_duration_fallback called for: {:?}", path);
@@ -330,10 +330,19 @@ impl EditorInstance {
     }
 
     pub async fn start_playback(self: &Arc<Self>, fps: u32, resolution_base: XY<u32>) {
+        debug!(
+            fps,
+            resolution_base_x = resolution_base.x,
+            resolution_base_y = resolution_base.y,
+            segment_count = self.segment_medias.len(),
+            "EditorInstance::start_playback called"
+        );
+
         let (mut handle, prev) = {
             let mut state = self.state.lock().await;
 
             let start_frame_number = state.playhead_position;
+            debug!(start_frame_number, "Starting playback from frame");
 
             let playback_handle = match (playback::Playback {
                 segment_medias: self.segment_medias.clone(),
@@ -363,18 +372,27 @@ impl EditorInstance {
 
         let this = self.clone();
         tokio::spawn(async move {
+            debug!("Playback event listener task started");
+            let mut frame_count = 0u64;
             loop {
                 let event = *handle.receive_event().await;
 
                 match event {
-                    playback::PlaybackEvent::Start => {}
+                    playback::PlaybackEvent::Start => {
+                        debug!("Playback event: Start");
+                    }
                     playback::PlaybackEvent::Frame(frame_number) => {
+                        frame_count += 1;
+                        if frame_count <= 3 || frame_count.is_multiple_of(30) {
+                            trace!(frame_number, frame_count, "Playback event: Frame");
+                        }
                         this.modify_and_emit_state(|state| {
                             state.playhead_position = frame_number;
                         })
                         .await;
                     }
                     playback::PlaybackEvent::Stop => {
+                        info!(frames_played = frame_count, "Playback event: Stop");
                         if let Err(e) = this.playback_active.send(false) {
                             tracing::warn!(%e, "failed to send playback_active=false");
                         }

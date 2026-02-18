@@ -26,7 +26,7 @@ use tokio::{
     sync::{mpsc as tokio_mpsc, watch},
     time::Instant,
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[cfg(not(target_os = "windows"))]
 use crate::audio::AudioPlaybackBuffer;
@@ -128,6 +128,15 @@ impl Playback {
     ) -> Result<PlaybackHandle, PlaybackStartError> {
         let fps_f64 = fps as f64;
 
+        debug!(
+            fps,
+            start_frame = self.start_frame_number,
+            resolution_base_x = resolution_base.x,
+            resolution_base_y = resolution_base.y,
+            segment_count = self.segment_medias.len(),
+            "Playback::start() called"
+        );
+
         if !(fps_f64.is_finite() && fps_f64 > 0.0) {
             warn!(fps, "Invalid FPS provided for playback start");
             return Err(PlaybackStartError::InvalidFps);
@@ -165,6 +174,14 @@ impl Playback {
         let segment_media_count = self.segment_medias.len();
 
         tokio::spawn(async move {
+            debug!(
+                has_timeline,
+                segment_media_count,
+                start_frame = *frame_request_rx.borrow(),
+                prefetch_duration,
+                "Prefetch task started"
+            );
+
             if !has_timeline {
                 warn!("Prefetch: No timeline configuration found");
             }
@@ -355,6 +372,14 @@ impl Playback {
                         frames_decoded = frames_decoded.saturating_add(1);
 
                         if let Some(segment_frames) = result {
+                            if frames_decoded <= 5 {
+                                debug!(
+                                    frame = frame_num,
+                                    segment = segment_index,
+                                    total_decoded = frames_decoded,
+                                    "Prefetch: frame decoded successfully"
+                                );
+                            }
                             let _ = prefetch_tx.send(PrefetchedFrame {
                                 frame_number: frame_num,
                                 segment_frames,
@@ -375,11 +400,18 @@ impl Playback {
         });
 
         tokio::spawn(async move {
+            debug!(
+                start_frame = self.start_frame_number,
+                fps, "Main playback task started"
+            );
+
             let duration = if let Some(timeline) = &self.project.borrow().timeline {
                 timeline.duration()
             } else {
                 f64::MAX
             };
+
+            debug!(duration, "Playback duration determined");
 
             let (audio_playhead_tx, audio_playhead_rx) =
                 watch::channel(self.start_frame_number as f64 / fps as f64);
@@ -416,6 +448,13 @@ impl Playback {
             let warmup_start = Instant::now();
             let mut first_frame_time: Option<Instant> = None;
 
+            debug!(
+                warmup_target_frames,
+                warmup_no_frames_timeout_secs = warmup_no_frames_timeout.as_secs(),
+                warmup_after_first_timeout_ms = warmup_after_first_timeout.as_millis() as u64,
+                "Starting warmup phase"
+            );
+
             while !*stop_rx.borrow() {
                 let should_start = if let Some(first_time) = first_frame_time {
                     prefetch_buffer.len() >= warmup_target_frames
@@ -425,13 +464,19 @@ impl Playback {
                 };
 
                 if should_start {
+                    debug!(
+                        buffered_frames = prefetch_buffer.len(),
+                        elapsed_ms = warmup_start.elapsed().as_millis() as u64,
+                        "Warmup complete, starting playback"
+                    );
                     break;
                 }
 
                 if first_frame_time.is_none() && warmup_start.elapsed() > warmup_no_frames_timeout {
-                    warn!(
-                        "Playback warmup timed out waiting for first frame after {:?}",
-                        warmup_start.elapsed()
+                    error!(
+                        elapsed_ms = warmup_start.elapsed().as_millis() as u64,
+                        timeout_secs = warmup_no_frames_timeout.as_secs(),
+                        "PLAYBACK WARMUP TIMED OUT - No frames received from prefetch task. This is likely the cause of play button not working."
                     );
                     let _ = event_tx.send(PlaybackEvent::Stop);
                     return;
@@ -440,18 +485,39 @@ impl Playback {
                 tokio::select! {
                     Some(prefetched) = prefetch_rx.recv() => {
                         if prefetched.frame_number >= frame_number {
+                            let received_frame = prefetched.frame_number;
                             prefetch_buffer.push_back(prefetched);
                             if first_frame_time.is_none() {
+                                debug!(
+                                    first_frame = received_frame,
+                                    elapsed_ms = warmup_start.elapsed().as_millis() as u64,
+                                    "Warmup: received first frame"
+                                );
                                 first_frame_time = Some(Instant::now());
+                            } else if prefetch_buffer.len() <= 5 || prefetch_buffer.len().is_multiple_of(10) {
+                                debug!(
+                                    frame = received_frame,
+                                    buffered = prefetch_buffer.len(),
+                                    "Warmup: frame received"
+                                );
                             }
                         }
                     }
                     _ = stop_rx.changed() => {
+                        debug!("Warmup: stop signal received");
                         if *stop_rx.borrow() {
                             break;
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if warmup_start.elapsed().as_millis() % 1000 < 100 {
+                            debug!(
+                                elapsed_ms = warmup_start.elapsed().as_millis() as u64,
+                                buffered = prefetch_buffer.len(),
+                                first_frame_received = first_frame_time.is_some(),
+                                "Warmup: waiting for frames..."
+                            );
+                        }
                     }
                 }
             }
@@ -460,10 +526,27 @@ impl Playback {
                 .make_contiguous()
                 .sort_by_key(|p| p.frame_number);
 
+            stop_rx.borrow_and_update();
+
             let start = Instant::now();
             let mut cached_project = self.project.borrow().clone();
 
+            debug!(
+                frame_number,
+                duration,
+                buffered_frames = prefetch_buffer.len(),
+                "Entering main playback loop"
+            );
+
             'playback: loop {
+                if total_frames_rendered == 0 {
+                    debug!(
+                        frame_number,
+                        buffered = prefetch_buffer.len(),
+                        "Playback loop iteration start (first frame)"
+                    );
+                }
+
                 if self.project.has_changed().unwrap_or(false) {
                     cached_project = self.project.borrow_and_update().clone();
                 }
@@ -492,16 +575,28 @@ impl Playback {
                 let next_deadline = start + frame_duration.mul_f64(frame_offset);
 
                 tokio::select! {
-                    _ = stop_rx.changed() => break 'playback,
+                    biased;
+
                     _ = tokio::time::sleep_until(next_deadline) => {}
+                    result = stop_rx.changed() => {
+                        if result.is_err() || *stop_rx.borrow() {
+                            debug!("Playback loop: stop signal received via watch channel");
+                            break 'playback;
+                        }
+                    }
                 }
 
                 if *stop_rx.borrow() {
+                    debug!("Playback loop: stop_rx is true, breaking");
                     break;
                 }
 
                 let playback_time = frame_number as f64 / fps_f64;
                 if playback_time >= duration {
+                    debug!(
+                        playback_time,
+                        duration, "Playback loop: reached end of duration"
+                    );
                     break;
                 }
 
@@ -536,7 +631,8 @@ impl Playback {
 
                             while wait_start.elapsed() < max_wait {
                                 tokio::select! {
-                                    _ = stop_rx.changed() => break 'playback,
+                                    biased;
+
                                     Some(prefetched) = prefetch_rx.recv() => {
                                         if prefetched.frame_number == frame_number {
                                             found_frame = Some(prefetched);
@@ -552,6 +648,11 @@ impl Playback {
                                             .unwrap_or(false);
                                         if !still_in_flight {
                                             break;
+                                        }
+                                    }
+                                    result = stop_rx.changed() => {
+                                        if result.is_err() || *stop_rx.borrow() {
+                                            break 'playback;
                                         }
                                     }
                                 }
@@ -608,6 +709,11 @@ impl Playback {
                             let Some((segment_time, segment)) =
                                 cached_project.get_segment_time(playback_time)
                             else {
+                                debug!(
+                                    playback_time,
+                                    frame_number,
+                                    "Playback loop: get_segment_time returned None, breaking"
+                                );
                                 break;
                             };
 
@@ -631,11 +737,15 @@ impl Playback {
 
                             let max_wait = Duration::from_millis(100);
                             let data = tokio::select! {
-                                _ = stop_rx.changed() => {
+                                biased;
+
+                                data = segment_media
+                                    .decoders
+                                    .get_frames(segment_time as f32, !cached_project.camera.hide, clip_offsets) => {
                                     if let Ok(mut guard) = main_in_flight.write() {
                                         guard.remove(&frame_number);
                                     }
-                                    break 'playback
+                                    data
                                 },
                                 _ = tokio::time::sleep(max_wait) => {
                                     if let Ok(mut guard) = main_in_flight.write() {
@@ -645,13 +755,14 @@ impl Playback {
                                     total_frames_skipped += 1;
                                     continue;
                                 },
-                                data = segment_media
-                                    .decoders
-                                    .get_frames(segment_time as f32, !cached_project.camera.hide, clip_offsets) => {
-                                    if let Ok(mut guard) = main_in_flight.write() {
-                                        guard.remove(&frame_number);
+                                result = stop_rx.changed() => {
+                                    if result.is_err() || *stop_rx.borrow() {
+                                        if let Ok(mut guard) = main_in_flight.write() {
+                                            guard.remove(&frame_number);
+                                        }
+                                        break 'playback
                                     }
-                                    data
+                                    continue;
                                 },
                             };
 
@@ -664,6 +775,12 @@ impl Playback {
                 if let Some((segment_frames, segment_index)) = segment_frames_opt {
                     let Some(segment_media) = self.segment_medias.get(segment_index as usize)
                     else {
+                        if total_frames_rendered == 0 {
+                            debug!(
+                                frame_number,
+                                segment_index, "Playback: segment_media not found for index"
+                            );
+                        }
                         frame_number = frame_number.saturating_add(1);
                         continue;
                     };
@@ -711,13 +828,20 @@ impl Playback {
                         .await;
 
                     total_frames_rendered += 1;
+
+                    if total_frames_rendered <= 3 {
+                        debug!(
+                            frame_number,
+                            total_frames_rendered, "Playback: frame rendered"
+                        );
+                    }
                 }
 
                 if last_stats_time.elapsed() >= stats_interval {
                     let effective_fps =
                         total_frames_rendered as f64 / start.elapsed().as_secs_f64().max(0.001);
                     let buffer_len = prefetch_buffer.len();
-                    info!(
+                    debug!(
                         effective_fps = format!("{:.1}", effective_fps),
                         total_rendered = total_frames_rendered,
                         total_skipped = total_frames_skipped,

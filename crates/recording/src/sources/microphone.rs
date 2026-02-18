@@ -130,9 +130,9 @@ impl AudioSource for Microphone {
             let (tx, rx) = flume::bounded(128);
 
             let send_timeout = if is_wireless {
-                Duration::from_millis(20)
+                Duration::from_millis(200)
             } else {
-                Duration::from_millis(5)
+                Duration::from_millis(100)
             };
 
             feed_lock

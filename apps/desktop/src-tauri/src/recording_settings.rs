@@ -1,6 +1,5 @@
-use cap_recording::{
-    RecordingMode, feeds::camera::DeviceOrModelID, sources::screen_capture::ScreenCaptureTarget,
-};
+use crate::camera_compat::DeviceOrModelID;
+use cap_recording::{RecordingMode, sources::screen_capture::ScreenCaptureTarget};
 use tauri::{AppHandle, Wry};
 use tauri_plugin_store::StoreExt;
 
@@ -33,7 +32,9 @@ impl RecordingSettingsStore {
         match app.store("store").map(|s| s.get(Self::KEY)) {
             Ok(Some(store)) => match serde_json::from_value(store) {
                 Ok(settings) => Ok(Some(settings)),
-                Err(e) => Err(format!("Failed to deserialize general settings store: {e}")),
+                Err(e) => Err(format!(
+                    "Failed to deserialize recording settings store: {e}"
+                )),
             },
             _ => Ok(None),
         }

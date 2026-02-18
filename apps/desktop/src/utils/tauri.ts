@@ -239,7 +239,7 @@ async performHapticFeedback(pattern: HapticPattern | null, time: HapticPerforman
 /**
  * Check if system audio capture is supported on the current platform and OS version.
  * On macOS, system audio capture requires macOS 13.0 or later.
- * On Windows/Linux, this may have different requirements.
+ * On Windows/Linux, this is always available.
  */
 async isSystemAudioCaptureSupported() : Promise<boolean> {
     return await TAURI_INVOKE("is_system_audio_capture_supported");

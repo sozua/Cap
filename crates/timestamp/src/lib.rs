@@ -79,6 +79,11 @@ impl Timestamp {
         {
             Self::MachAbsoluteTime(MachAbsoluteTimestamp::from_cpal(instant))
         }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = instant;
+            Self::Instant(Instant::now())
+        }
     }
 }
 

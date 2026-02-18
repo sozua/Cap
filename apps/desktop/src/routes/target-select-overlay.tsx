@@ -367,6 +367,11 @@ function Inner() {
 										}),
 									);
 									setOptions("targetMode", null);
+									if (targetUnderCursor.display_id) {
+										invoke("move_camera_to_display", {
+											displayId: targetUnderCursor.display_id,
+										}).catch(() => {});
+									}
 									commands.closeTargetSelectOverlays();
 								}}
 							>
@@ -794,14 +799,6 @@ function Inner() {
 						if (was && !interacting) {
 							if (options.mode === "screenshot" && isValid()) {
 								const cropBounds = crop();
-								const displayInfo = areaDisplayInfo.data;
-								console.log("[Screenshot Debug] crop bounds:", cropBounds);
-								console.log("[Screenshot Debug] display info:", displayInfo);
-								console.log(
-									"[Screenshot Debug] window.innerWidth/Height:",
-									window.innerWidth,
-									window.innerHeight,
-								);
 
 								const target: ScreenCaptureTarget = {
 									variant: "area",
@@ -818,11 +815,6 @@ function Inner() {
 									},
 								};
 
-								console.log(
-									"[Screenshot Debug] target being sent:",
-									JSON.stringify(target, null, 2),
-								);
-
 								try {
 									const allWindows = await WebviewWindow.getAll();
 									for (const win of allWindows) {
@@ -832,9 +824,7 @@ function Inner() {
 									}
 									await new Promise((resolve) => setTimeout(resolve, 50));
 
-									const path = await invoke<string>("take_screenshot", {
-										target,
-									});
+									const path = await commands.takeScreenshot(target);
 									await commands.showWindow({ ScreenshotEditor: { path } });
 									await commands.closeTargetSelectOverlays();
 								} catch (e) {
@@ -1346,9 +1336,7 @@ function RecordingControls(props: {
 
 								if (rawOptions.mode === "screenshot") {
 									try {
-										const path = await invoke<string>("take_screenshot", {
-											target: props.target,
-										});
+										const path = await commands.takeScreenshot(props.target);
 										commands.showWindow({ ScreenshotEditor: { path } });
 										commands.closeTargetSelectOverlays();
 									} catch (e) {

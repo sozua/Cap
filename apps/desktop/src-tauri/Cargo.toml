@@ -90,6 +90,7 @@ cap-export = { path = "../../../crates/export" }
 cap-enc-ffmpeg = { path = "../../../crates/enc-ffmpeg" }
 cap-media-info = { path = "../../../crates/media-info" }
 scap-targets = { path = "../../../crates/scap-targets" }
+scap-pipewire = { path = "../../../crates/scap-pipewire" }
 scap-screencapturekit = { path = "../../../crates/scap-screencapturekit" }
 scap-direct3d = { path = "../../../crates/scap-direct3d" }
 
@@ -148,3 +149,8 @@ winreg = "0.55"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29.0", features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["shm", "randr"] }
+gtk = "0.18"
+gdk = "0.18"

@@ -1,13 +1,11 @@
 use cap_cursor_capture::CursorCropBounds;
 use cap_cursor_info::CursorShape;
-use cap_project::{CursorClickEvent, CursorEvents, CursorMoveEvent, XY};
+use cap_project::CursorEvents;
+use cap_project::{CursorClickEvent, CursorMoveEvent, XY};
 use cap_timestamp::Timestamps;
 use futures::{FutureExt, future::Shared};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::path::Path;
+use std::{collections::HashMap, path::PathBuf};
 use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -59,6 +57,7 @@ fn flush_cursor_data(output_path: &Path, moves: &[CursorMoveEvent], clicks: &[Cu
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[tracing::instrument(name = "cursor", skip_all)]
 pub fn spawn_cursor_recorder(
     crop_bounds: CursorCropBounds,
@@ -231,6 +230,233 @@ struct CursorData {
     image: Vec<u8>,
     hotspot: XY<f64>,
     shape: Option<CursorShape>,
+}
+
+#[cfg(target_os = "linux")]
+fn get_cursor_data(conn: &x11rb::rust_connection::RustConnection) -> Option<CursorData> {
+    use x11rb::protocol::xfixes::ConnectionExt as XFixesConnectionExt;
+
+    let reply = conn.xfixes_get_cursor_image_and_name().ok()?.reply().ok()?;
+
+    let width = reply.width as u32;
+    let height = reply.height as u32;
+    let xhot = reply.xhot as f64;
+    let yhot = reply.yhot as f64;
+
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let mut rgba_data = Vec::with_capacity((width * height * 4) as usize);
+    for pixel in &reply.cursor_image {
+        let a = ((pixel >> 24) & 0xFF) as u8;
+        let r = ((pixel >> 16) & 0xFF) as u8;
+        let g = ((pixel >> 8) & 0xFF) as u8;
+        let b = (pixel & 0xFF) as u8;
+        rgba_data.push(r);
+        rgba_data.push(g);
+        rgba_data.push(b);
+        rgba_data.push(a);
+    }
+
+    let rgba_image = image::RgbaImage::from_raw(width, height, rgba_data)?;
+
+    let mut png_data = Vec::new();
+    rgba_image
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_data),
+            image::ImageFormat::Png,
+        )
+        .ok()?;
+
+    let cursor_name = String::from_utf8_lossy(&reply.name);
+    let shape = cap_cursor_info::CursorShapeLinux::from_x11_cursor_name(&cursor_name)
+        .map(cap_cursor_info::CursorShape::from);
+
+    Some(CursorData {
+        image: png_data,
+        hotspot: XY::new(xhot / width as f64, yhot / height as f64),
+        shape,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[tracing::instrument(name = "cursor", skip_all)]
+pub fn spawn_cursor_recorder(
+    crop_bounds: CursorCropBounds,
+    display: scap_targets::Display,
+    cursors_dir: PathBuf,
+    prev_cursors: Cursors,
+    next_cursor_id: u32,
+    start_time: Timestamps,
+    output_path: Option<PathBuf>,
+) -> CursorActor {
+    use device_query::{DeviceQuery, DeviceState};
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use tracing::{error, info};
+
+    let stop_token = CancellationToken::new();
+    let (tx, rx) = oneshot::channel();
+
+    let running = Arc::new(AtomicBool::new(true));
+    let running_clone = running.clone();
+    let stop_token_clone = stop_token.clone();
+
+    std::thread::spawn(move || {
+        let device_state = DeviceState::new();
+        let mut last_mouse_state = device_state.get_mouse();
+
+        let mut last_position = cap_cursor_capture::RawCursorPosition::get();
+
+        std::fs::create_dir_all(&cursors_dir).ok();
+
+        let x11_conn = x11rb::rust_connection::RustConnection::connect(None)
+            .ok()
+            .map(|(conn, _screen_num)| {
+                use x11rb::protocol::xfixes::ConnectionExt as XFixesConnectionExt;
+                conn.xfixes_query_version(4, 0).ok();
+                conn
+            });
+
+        let mut response = CursorActorResponse {
+            cursors: prev_cursors,
+            next_cursor_id,
+            moves: vec![],
+            clicks: vec![],
+        };
+
+        let mut last_flush = Instant::now();
+        let flush_interval = Duration::from_secs(CURSOR_FLUSH_INTERVAL_SECS);
+        let mut last_cursor_id: Option<String> = None;
+
+        while running_clone.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(16));
+
+            let elapsed = start_time.instant().elapsed().as_secs_f64() * 1000.0;
+            let mouse_state = device_state.get_mouse();
+
+            let position = cap_cursor_capture::RawCursorPosition::get();
+            let position_changed = position != last_position;
+
+            if position_changed {
+                last_position = position;
+            }
+
+            let cursor_id = if let Some(data) = x11_conn.as_ref().and_then(get_cursor_data) {
+                let hash_bytes = Sha256::digest(&data.image);
+                let id = u64::from_le_bytes(
+                    hash_bytes[..8]
+                        .try_into()
+                        .expect("sha256 produces at least 8 bytes"),
+                );
+
+                let cursor_id = if let Some(existing_id) = response.cursors.get(&id) {
+                    existing_id.id.to_string()
+                } else {
+                    let cursor_id = response.next_cursor_id.to_string();
+                    let file_name = format!("cursor_{cursor_id}.png");
+                    let cursor_path = cursors_dir.join(&file_name);
+
+                    if let Ok(image) = image::load_from_memory(&data.image) {
+                        let rgba_image = image.into_rgba8();
+
+                        if let Err(e) = rgba_image.save(&cursor_path) {
+                            error!("Failed to save cursor image: {}", e);
+                        } else {
+                            info!("Saved cursor {cursor_id} image to: {:?}", file_name);
+                            response.cursors.insert(
+                                id,
+                                Cursor {
+                                    file_name,
+                                    id: response.next_cursor_id,
+                                    hotspot: data.hotspot,
+                                    shape: data.shape,
+                                },
+                            );
+                            response.next_cursor_id += 1;
+                        }
+                    }
+
+                    cursor_id
+                };
+                last_cursor_id = Some(cursor_id.clone());
+                Some(cursor_id)
+            } else {
+                last_cursor_id.clone()
+            };
+
+            let Some(cursor_id) = cursor_id else {
+                continue;
+            };
+
+            if position_changed {
+                let cropped_norm_pos = position
+                    .relative_to_display(display)
+                    .and_then(|p| p.normalize())
+                    .map(|p| p.with_crop(crop_bounds));
+
+                if let Some(pos) = cropped_norm_pos {
+                    let mouse_event = CursorMoveEvent {
+                        active_modifiers: vec![],
+                        cursor_id: cursor_id.clone(),
+                        time_ms: elapsed,
+                        x: pos.x(),
+                        y: pos.y(),
+                    };
+                    response.moves.push(mouse_event);
+                }
+            }
+
+            for (num, &pressed) in mouse_state.button_pressed.iter().enumerate() {
+                let Some(prev) = last_mouse_state.button_pressed.get(num) else {
+                    continue;
+                };
+
+                if pressed == *prev {
+                    continue;
+                }
+
+                let mouse_event = CursorClickEvent {
+                    down: pressed,
+                    active_modifiers: vec![],
+                    cursor_num: num as u8,
+                    cursor_id: cursor_id.clone(),
+                    time_ms: elapsed,
+                };
+                response.clicks.push(mouse_event);
+            }
+
+            last_mouse_state = mouse_state;
+
+            if let Some(ref path) = output_path
+                && last_flush.elapsed() >= flush_interval
+            {
+                flush_cursor_data(path, &response.moves, &response.clicks);
+                last_flush = Instant::now();
+            }
+        }
+
+        info!("cursor recorder done");
+
+        if let Some(ref path) = output_path {
+            flush_cursor_data(path, &response.moves, &response.clicks);
+        }
+
+        let _ = tx.send(response);
+    });
+
+    tokio::spawn(async move {
+        stop_token_clone.cancelled().await;
+        running.store(false, Ordering::SeqCst);
+    });
+
+    CursorActor {
+        stop: Some(stop_token.drop_guard()),
+        rx: rx.shared(),
+    }
 }
 
 #[cfg(target_os = "macos")]

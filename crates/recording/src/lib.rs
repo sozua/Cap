@@ -18,7 +18,8 @@ pub use resolution_limits::{H264_MAX_DIMENSION, calculate_gpu_compatible_size};
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_sources;
 
-pub use feeds::{camera::CameraFeed, microphone::MicrophoneFeed};
+pub use feeds::camera::CameraFeed;
+pub use feeds::microphone::MicrophoneFeed;
 pub use output_pipeline::*;
 pub use sources::screen_capture;
 
@@ -29,7 +30,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
 
-use crate::{feeds::camera::CameraFeedLock, sources::screen_capture::ScreenCaptureTarget};
+use crate::feeds::camera::CameraFeedLock;
+use crate::sources::screen_capture::ScreenCaptureTarget;
 
 #[derive(specta::Type, Serialize, Deserialize, Clone, Debug, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

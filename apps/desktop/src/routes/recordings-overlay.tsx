@@ -99,7 +99,7 @@ export default function () {
 
 	return (
 		<div
-			class="w-screen h-[100vh] bg-transparent relative overflow-y-hidden"
+			class="w-screen h-[100vh] relative overflow-y-hidden bg-transparent"
 			style={{
 				"scrollbar-color": "auto transparent",
 			}}
@@ -138,9 +138,6 @@ export default function () {
 									const { duration, size } = result;
 									// Calculate estimated export time (rough estimation: 1.5x real-time for 1080p)
 									const estimatedExportTime = Math.ceil(duration * 1.5);
-									console.log(
-										`Metadata for ${media.path}: duration=${duration}, size=${size}, estimatedExport=${estimatedExportTime}`,
-									);
 
 									return { duration, size, estimatedExportTime };
 								});
@@ -170,7 +167,7 @@ export default function () {
 										>
 											<div
 												class={cx(
-													"w-full h-full flex relative bg-transparent z-10 overflow-hidden transition-all",
+													"w-full h-full flex relative z-10 overflow-hidden transition-all bg-transparent",
 													isLoading() && "backdrop-blur bg-gray-12",
 												)}
 												style={{
@@ -732,7 +729,6 @@ function createRecordingMutations(
 			}
 
 			const uploadChannel = new Channel<UploadProgress>((progress) => {
-				console.log("Upload progress:", progress);
 				setActionState(
 					produce((actionState) => {
 						if (

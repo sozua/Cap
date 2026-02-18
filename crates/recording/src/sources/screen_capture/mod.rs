@@ -20,6 +20,11 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
 pub struct StopCapturing;
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -88,51 +93,56 @@ impl ScreenCaptureTarget {
         match self {
             Self::Display { .. } => {
                 #[cfg(target_os = "macos")]
-                #[allow(clippy::needless_return)]
                 {
                     let display = self.display()?;
-                    return Some(CursorCropBounds::new_macos(LogicalBounds::new(
+                    Some(CursorCropBounds::new_macos(LogicalBounds::new(
                         LogicalPosition::new(0.0, 0.0),
                         display.raw_handle().logical_size()?,
-                    )));
+                    )))
                 }
 
                 #[cfg(windows)]
-                #[allow(clippy::needless_return)]
                 {
                     let display = self.display()?;
-                    return Some(CursorCropBounds::new_windows(PhysicalBounds::new(
+                    Some(CursorCropBounds::new_windows(PhysicalBounds::new(
                         PhysicalPosition::new(0.0, 0.0),
                         display.raw_handle().physical_size()?,
-                    )));
+                    )))
+                }
+
+                #[cfg(target_os = "linux")]
+                {
+                    let display = self.display()?;
+                    Some(CursorCropBounds::new_linux(LogicalBounds::new(
+                        LogicalPosition::new(0.0, 0.0),
+                        display.logical_size()?,
+                    )))
                 }
             }
             Self::Window { id } => {
                 let window = Window::from_id(id)?;
 
                 #[cfg(target_os = "macos")]
-                #[allow(clippy::needless_return)]
                 {
                     let display = self.display()?;
                     let display_position = display.raw_handle().logical_position();
                     let window_bounds = window.raw_handle().logical_bounds()?;
 
-                    return Some(CursorCropBounds::new_macos(LogicalBounds::new(
+                    Some(CursorCropBounds::new_macos(LogicalBounds::new(
                         LogicalPosition::new(
                             window_bounds.position().x() - display_position.x(),
                             window_bounds.position().y() - display_position.y(),
                         ),
                         window_bounds.size(),
-                    )));
+                    )))
                 }
 
                 #[cfg(windows)]
-                #[allow(clippy::needless_return)]
                 {
                     let display_bounds = self.display()?.raw_handle().physical_bounds()?;
                     let window_bounds = window.raw_handle().physical_bounds()?;
 
-                    return Some(CursorCropBounds::new_windows(PhysicalBounds::new(
+                    Some(CursorCropBounds::new_windows(PhysicalBounds::new(
                         PhysicalPosition::new(
                             window_bounds.position().x() - display_bounds.position().x(),
                             window_bounds.position().y() - display_bounds.position().y(),
@@ -141,18 +151,25 @@ impl ScreenCaptureTarget {
                             window_bounds.size().width(),
                             window_bounds.size().height(),
                         ),
-                    )));
+                    )))
+                }
+
+                #[cfg(target_os = "linux")]
+                {
+                    let window_bounds = window.raw_handle().logical_bounds()?;
+                    Some(CursorCropBounds::new_linux(LogicalBounds::new(
+                        LogicalPosition::new(0.0, 0.0),
+                        window_bounds.size(),
+                    )))
                 }
             }
             Self::Area { bounds, .. } => {
                 #[cfg(target_os = "macos")]
-                #[allow(clippy::needless_return)]
                 {
-                    return Some(CursorCropBounds::new_macos(*bounds));
+                    Some(CursorCropBounds::new_macos(*bounds))
                 }
 
                 #[cfg(windows)]
-                #[allow(clippy::needless_return)]
                 {
                     let display = self.display()?;
                     let display_bounds = display.raw_handle().physical_bounds()?;
@@ -160,7 +177,7 @@ impl ScreenCaptureTarget {
 
                     let scale = display_bounds.size().width() / display_logical_size.width();
 
-                    return Some(CursorCropBounds::new_windows(PhysicalBounds::new(
+                    Some(CursorCropBounds::new_windows(PhysicalBounds::new(
                         PhysicalPosition::new(
                             bounds.position().x() * scale,
                             bounds.position().y() * scale,
@@ -169,7 +186,12 @@ impl ScreenCaptureTarget {
                             bounds.size().width() * scale,
                             bounds.size().height() * scale,
                         ),
-                    )));
+                    )))
+                }
+
+                #[cfg(target_os = "linux")]
+                {
+                    Some(CursorCropBounds::new_linux(*bounds))
                 }
             }
             Self::CameraOnly => None,
@@ -269,9 +291,12 @@ impl<TCaptureFormat: ScreenCaptureFormat> Clone for ScreenCaptureConfig<TCapture
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    #[allow(dead_code)]
     display: DisplayId,
+    #[allow(dead_code)]
     crop_bounds: Option<CropBounds>,
     fps: u32,
+    #[allow(dead_code)]
     show_cursor: bool,
 }
 
@@ -280,6 +305,9 @@ pub type CropBounds = LogicalBounds;
 
 #[cfg(windows)]
 pub type CropBounds = PhysicalBounds;
+
+#[cfg(target_os = "linux")]
+pub type CropBounds = LogicalBounds;
 
 impl Config {
     pub fn fps(&self) -> u32 {
@@ -330,6 +358,14 @@ impl<TCaptureFormat: ScreenCaptureFormat> ScreenCaptureConfig<TCaptureFormat> {
             #[cfg(target_os = "windows")]
             {
                 crop_bounds.map(|b| b.size().map(|v| (v / 2.0).floor() * 2.0))
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                crop_bounds.map(|b| {
+                    let logical_size = b.size();
+                    PhysicalSize::new(logical_size.width(), logical_size.height())
+                })
             }
         }
         .or_else(|| display.physical_size())

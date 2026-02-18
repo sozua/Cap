@@ -5,11 +5,13 @@ mod audio;
 mod audio_meter;
 mod auth;
 mod camera;
+mod camera_compat;
 mod camera_legacy;
 mod captions;
 mod deeplink_actions;
 mod editor_window;
 mod export;
+#[allow(dead_code)]
 mod fake_window;
 mod flags;
 mod frame_ws;
@@ -133,6 +135,29 @@ impl CameraWindowCloseGate {
 
     pub fn set_allow_close(&self, value: bool) {
         self.0.store(value, Ordering::Release);
+    }
+}
+
+pub struct CameraShowTimestamp(AtomicU64);
+
+impl Default for CameraShowTimestamp {
+    fn default() -> Self {
+        Self(AtomicU64::new(0))
+    }
+}
+
+impl CameraShowTimestamp {
+    pub fn mark_shown(&self) {
+        self.0.store(now_millis(), Ordering::Release);
+    }
+
+    pub fn recently_shown(&self, within_ms: u64) -> bool {
+        let shown_at = self.0.load(Ordering::Acquire);
+        if shown_at == 0 {
+            return false;
+        }
+        let elapsed = now_millis().saturating_sub(shown_at);
+        elapsed < within_ms
     }
 }
 
@@ -653,12 +678,18 @@ async fn set_camera_input(
             }
 
             if !skip_camera_window.unwrap_or(false) {
+                {
+                    let app = &mut *state.write().await;
+                    app.camera_cleanup_done = true;
+                }
+
                 let show_result = ShowCapWindow::Camera { centered: false }
                     .show(&app_handle)
                     .await;
                 show_result
                     .map_err(|err| error!("Failed to show camera preview window: {err}"))
                     .ok();
+                app_handle.state::<CameraShowTimestamp>().mark_shown();
             }
         }
     }
@@ -872,6 +903,8 @@ fn spawn_devices_snapshot_emitter(app_handle: AppHandle) {
             }
             let dur = if fast_loops < 10 {
                 std::time::Duration::from_millis(500)
+            } else if cfg!(target_os = "linux") {
+                std::time::Duration::from_secs(3)
             } else {
                 std::time::Duration::from_secs(5)
             };
@@ -1430,8 +1463,6 @@ pub(crate) async fn create_screenshot(
 #[specta::specta]
 #[instrument(skip(app))]
 async fn copy_file_to_path(app: AppHandle, src: String, dst: String) -> Result<(), String> {
-    println!("Attempting to copy file from {src} to {dst}");
-
     let is_screenshot = src.contains("screenshots/");
     let is_gif = src.ends_with(".gif") || dst.ends_with(".gif");
 
@@ -1495,8 +1526,6 @@ async fn copy_file_to_path(app: AppHandle, src: String, dst: String) -> Result<(
                     continue;
                 }
 
-                println!("Successfully copied {bytes} bytes from {src} to {dst}");
-
                 notifications::send_notification(
                     &app,
                     if is_screenshot {
@@ -1557,8 +1586,6 @@ async fn copy_screenshot_to_clipboard(
     clipboard: MutableState<'_, ClipboardContext>,
     path: String,
 ) -> Result<(), String> {
-    println!("Copying screenshot to clipboard: {path:?}");
-
     let img_data = clipboard_rs::RustImageData::from_path(&path)
         .map_err(|e| format!("Failed to copy screenshot to clipboard: {e}"))?;
     clipboard
@@ -1576,8 +1603,6 @@ async fn copy_image_to_clipboard(
     clipboard: MutableState<'_, ClipboardContext>,
     data: Vec<u8>,
 ) -> Result<(), String> {
-    println!("Copying image to clipboard ({} bytes)", data.len());
-
     let img_data = clipboard_rs::RustImageData::from_bytes(&data)
         .map_err(|e| format!("Failed to create image data from bytes: {e}"))?;
     clipboard
@@ -1592,12 +1617,12 @@ async fn copy_image_to_clipboard(
 #[specta::specta]
 #[instrument(skip(_app))]
 async fn open_file_path(_app: AppHandle, path: PathBuf) -> Result<(), String> {
-    let path_str = path.to_str().ok_or("Invalid path")?;
+    let _path_str = path.to_str().ok_or("Invalid path")?;
 
     #[cfg(target_os = "windows")]
     {
         Command::new("explorer")
-            .args(["/select,", path_str])
+            .args(["/select,", _path_str])
             .spawn()
             .map_err(|e| format!("Failed to open folder: {e}"))?;
     }
@@ -1606,7 +1631,7 @@ async fn open_file_path(_app: AppHandle, path: PathBuf) -> Result<(), String> {
     {
         Command::new("open")
             .arg("-R")
-            .arg(path_str)
+            .arg(_path_str)
             .spawn()
             .map_err(|e| format!("Failed to open folder: {e}"))?;
     }
@@ -1703,10 +1728,6 @@ async fn create_editor_instance(window: Window) -> Result<SerializedEditorInstan
 
     let editor_instance = EditorInstances::get_or_create(&window, path).await?;
 
-    let meta = editor_instance.meta();
-
-    println!("Pretty name: {}", meta.pretty_name);
-
     Ok(SerializedEditorInstance {
         frames_socket_url: format!("ws://localhost:{}", editor_instance.ws_port),
         recording_duration: editor_instance.recordings.duration(),
@@ -1767,7 +1788,6 @@ async fn copy_video_to_clipboard(
     clipboard: MutableState<'_, ClipboardContext>,
     path: String,
 ) -> Result<(), String> {
-    println!("copying");
     let _ = clipboard.write().await.set_files(vec![path]);
 
     notifications::send_notification(
@@ -2143,13 +2163,10 @@ async fn upload_screenshot(
         return Ok(UploadResult::UpgradeRequired);
     }
 
-    println!("Uploading screenshot: {screenshot_path:?}");
-
     let screenshot_dir = screenshot_path.parent().unwrap().to_path_buf();
     let mut meta = RecordingMeta::load_for_project(&screenshot_dir).unwrap();
 
     let share_link = if let Some(sharing) = meta.sharing.as_ref() {
-        println!("Screenshot already uploaded, using existing link");
         sharing.link.clone()
     } else {
         let uploaded = upload_image(&app, screenshot_path.clone())
@@ -2165,8 +2182,6 @@ async fn upload_screenshot(
 
         uploaded.link
     };
-
-    println!("Copying to clipboard: {share_link:?}");
 
     let _ = clipboard.write().await.set_text(share_link.clone());
 
@@ -2185,33 +2200,18 @@ async fn save_file_dialog(
 ) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
 
-    println!("save_file_dialog called with file_name: {file_name}, file_type: {file_type}");
-
     let file_name = file_name
         .strip_suffix(".cap")
         .unwrap_or(&file_name)
         .to_string();
-    println!("File name after removing .cap suffix: {file_name}");
 
     let (name, extension) = match file_type.as_str() {
-        "recording" => {
-            println!("File type is recording");
-            ("MP4 Video", "mp4")
-        }
-        "screenshot" => {
-            println!("File type is screenshot");
-            ("PNG Image", "png")
-        }
-        _ => {
-            println!("Invalid file type: {file_type}");
-            return Err("Invalid file type".to_string());
-        }
+        "recording" => ("MP4 Video", "mp4"),
+        "screenshot" => ("PNG Image", "png"),
+        _ => return Err("Invalid file type".to_string()),
     };
 
-    println!("Showing save dialog with name: {name}, extension: {extension}");
-
     let (tx, rx) = std::sync::mpsc::channel();
-    println!("Created channel for communication");
 
     app.dialog()
         .file()
@@ -2219,7 +2219,6 @@ async fn save_file_dialog(
         .set_file_name(file_name)
         .add_filter(name, &[extension])
         .save_file(move |path| {
-            println!("Save file callback triggered");
             let _ = tx.send(
                 path.as_ref()
                     .and_then(|p| p.as_path())
@@ -2227,14 +2226,9 @@ async fn save_file_dialog(
             );
         });
 
-    println!("Waiting for user selection");
     match rx.recv() {
-        Ok(result) => {
-            println!("Save dialog result: {result:?}");
-            Ok(result)
-        }
+        Ok(result) => Ok(result),
         Err(e) => {
-            println!("Error receiving result: {e}");
             notifications::send_notification(
                 &app,
                 notifications::NotificationType::VideoSaveFailed,
@@ -2400,7 +2394,7 @@ fn list_screenshots(app: AppHandle) -> Result<Vec<(PathBuf, RecordingMeta)>, Str
 #[specta::specta]
 #[instrument(skip(app))]
 async fn check_upgraded_and_update(app: AppHandle) -> Result<bool, String> {
-    println!("Checking upgraded status and updating...");
+    tracing::debug!("Checking upgraded status and updating...");
 
     if let Ok(Some(settings)) = GeneralSettingsStore::get(&app)
         && settings.commercial_license.is_some()
@@ -2409,7 +2403,6 @@ async fn check_upgraded_and_update(app: AppHandle) -> Result<bool, String> {
     }
 
     let Ok(Some(auth)) = AuthStore::get(&app) else {
-        println!("No auth found, clearing auth store");
         AuthStore::set(&app, None).map_err(|e| e.to_string())?;
         return Ok(false);
     };
@@ -2420,29 +2413,21 @@ async fn check_upgraded_and_update(app: AppHandle) -> Result<bool, String> {
         return Ok(true);
     }
 
-    println!(
-        "Fetching plan for user {}",
-        auth.user_id.as_deref().unwrap_or("unknown")
-    );
     let response = app
         .authed_api_request("/api/desktop/plan", |client, url| client.get(url))
         .await
-        .map_err(|e| {
-            println!("Failed to fetch plan: {e}");
-            e.to_string()
-        })?;
+        .map_err(|e| e.to_string())?;
 
-    println!("Plan fetch response status: {}", response.status());
-    let plan_data = response.json::<serde_json::Value>().await.map_err(|e| {
-        println!("Failed to parse plan response: {e}");
-        format!("Failed to parse plan response: {e}")
-    })?;
+    let plan_data = response
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("Failed to parse plan response: {e}"))?;
 
     let is_pro = plan_data
         .get("upgraded")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    println!("Pro status: {is_pro}");
+
     let updated_auth = AuthStore {
         secret: auth.secret,
         user_id: auth.user_id,
@@ -2454,7 +2439,6 @@ async fn check_upgraded_and_update(app: AppHandle) -> Result<bool, String> {
         }),
         organizations: auth.organizations,
     };
-    println!("Updating auth store with new pro status");
     AuthStore::set(&app, Some(updated_auth)).map_err(|e| e.to_string())?;
 
     Ok(is_pro)
@@ -2735,11 +2719,8 @@ async fn check_notification_permissions(app: AppHandle) {
 
     match app.notification().permission_state() {
         Ok(state) if state != PermissionState::Granted => {
-            println!("Requesting notification permission");
             match app.notification().request_permission() {
-                Ok(PermissionState::Granted) => {
-                    println!("Notification permission granted");
-                }
+                Ok(PermissionState::Granted) => {}
                 Ok(_) | Err(_) => {
                     GeneralSettingsStore::update(&app, |s| {
                         s.enable_notifications = false;
@@ -2748,11 +2729,9 @@ async fn check_notification_permissions(app: AppHandle) {
                 }
             }
         }
-        Ok(_) => {
-            println!("Notification permission already granted");
-        }
+        Ok(_) => {}
         Err(e) => {
-            eprintln!("Error checking notification permission state: {e}");
+            tracing::warn!("Error checking notification permission state: {e}");
         }
     }
 }
@@ -2907,6 +2886,9 @@ pub async fn run(recording_logging_handle: LoggingHandle, logs_dir: PathBuf) {
 
     posthog::init();
 
+    #[cfg(target_os = "linux")]
+    platform::linux_startup::validate_linux_environment();
+
     let tauri_context = tauri::generate_context!();
 
     let specta_builder = tauri_specta::Builder::new()
@@ -3016,6 +2998,7 @@ pub async fn run(recording_logging_handle: LoggingHandle, logs_dir: PathBuf) {
             target_select_overlay::display_information,
             target_select_overlay::get_window_icon,
             target_select_overlay::focus_window,
+            target_select_overlay::move_camera_to_display,
             editor_delete_project,
             format_project_name,
             recovery::find_incomplete_recordings,
@@ -3289,6 +3272,7 @@ pub async fn run(recording_logging_handle: LoggingHandle, logs_dir: PathBuf) {
 
                 app.manage(camera_session_id_handle);
                 app.manage(CameraWindowCloseGate::default());
+                app.manage(CameraShowTimestamp::default());
                 app.manage(CameraWindowPositionGuard::default());
                 app.manage(CameraWindowOperationLock::default());
 
@@ -3303,9 +3287,7 @@ pub async fn run(recording_logging_handle: LoggingHandle, logs_dir: PathBuf) {
 
             tokio::spawn(check_notification_permissions(app.clone()));
 
-            println!("Checking startup completion and permissions...");
             let permissions = permissions::do_permissions_check(false);
-            println!("Permissions check result: {permissions:?}");
 
             tokio::spawn({
                 let app = app.clone();
@@ -3322,8 +3304,6 @@ pub async fn run(recording_logging_handle: LoggingHandle, logs_dir: PathBuf) {
                     {
                         let _ = ShowCapWindow::Setup.show(&app).await;
                     } else {
-                        println!("Permissions granted, showing main window");
-
                         let _ = ShowCapWindow::Main {
                             init_target_mode: None,
                         }
@@ -3408,9 +3388,18 @@ pub async fn run(recording_logging_handle: LoggingHandle, logs_dir: PathBuf) {
                                     return;
                                 }
 
+                                let show_ts = app.state::<CameraShowTimestamp>();
+                                if show_ts.recently_shown(5000) {
+                                    api.prevent_close();
+                                    tracing::warn!(
+                                        "Camera CloseRequested suppressed (window shown <5s ago)"
+                                    );
+                                    return;
+                                }
+
                                 api.prevent_close();
                                 let _ = window.hide();
-                                tracing::warn!("Camera window CloseRequested event received!");
+                                tracing::warn!("Camera window CloseRequested: hiding window");
                                 let session_id =
                                     app.state::<Arc<AtomicU64>>().load(Ordering::Acquire);
                                 let app = app.clone();
@@ -3501,6 +3490,9 @@ pub async fn run(recording_logging_handle: LoggingHandle, logs_dir: PathBuf) {
                                                 | CapWindowId::Camera
                                         )
                                     {
+                                        if matches!(id, CapWindowId::Camera) {
+                                            app.state::<CameraShowTimestamp>().mark_shown();
+                                        }
                                         let _ = window.show();
                                     }
                                 }
@@ -3703,8 +3695,38 @@ fn restore_main_windows_if_no_editors(app: &AppHandle) {
         if let Some(main) = CapWindowId::Main.get(app) {
             let _ = main.show();
         }
+        #[cfg(target_os = "linux")]
+        {
+            let camera = CapWindowId::Camera.get(app);
+            let was_hidden = camera
+                .as_ref()
+                .is_some_and(|w| !w.is_visible().unwrap_or(true));
+
+            if was_hidden {
+                tracing::debug!(
+                    "Camera window was hidden on Linux, destroying and recreating with fresh webview"
+                );
+                if let Some(camera) = camera {
+                    let _ = camera.destroy();
+                }
+                let app = app.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    if let Err(e) = (ShowCapWindow::Camera { centered: false }).show(&app).await {
+                        tracing::error!("Failed to recreate camera window: {e}");
+                    }
+                    app.state::<CameraShowTimestamp>().mark_shown();
+                });
+            } else if let Some(camera) = camera {
+                let _ = camera.show();
+                app.state::<CameraShowTimestamp>().mark_shown();
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
         if let Some(camera) = CapWindowId::Camera.get(app) {
             let _ = camera.show();
+            app.state::<CameraShowTimestamp>().mark_shown();
         }
     }
 }

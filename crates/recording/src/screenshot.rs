@@ -8,6 +8,7 @@ use scap_ffmpeg::AsFFmpeg;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use tracing::debug;
 #[cfg(target_os = "macos")]
 use tracing::error;
@@ -46,6 +47,7 @@ fn unsupported_error() -> anyhow::Error {
     anyhow!(WINDOWS_CAPTURE_UNSUPPORTED)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[derive(Clone, Copy)]
 enum ChannelOrder {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -53,6 +55,7 @@ enum ChannelOrder {
     Bgra,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn rgb_from_rgba(
     data: &[u8],
     width: usize,
@@ -98,6 +101,7 @@ fn rgb_from_rgba(
     RgbImage::from_raw(width as u32, height as u32, rgb)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn rgba_from_raw(
     data: &[u8],
     width: usize,
@@ -794,7 +798,13 @@ fn try_fast_capture(target: &ScreenCaptureTarget) -> Option<DynamicImage> {
     Some(image)
 }
 
+#[allow(unreachable_code)]
 pub async fn capture_screenshot(target: ScreenCaptureTarget) -> anyhow::Result<DynamicImage> {
+    #[cfg(target_os = "linux")]
+    {
+        return capture_screenshot_linux(&target).map(DynamicImage::ImageRgb8);
+    }
+
     #[cfg(target_os = "macos")]
     {
         if let Some(image) = try_fast_capture(&target) {
@@ -1083,6 +1093,7 @@ fn crop_area_if_needed(
     target: &ScreenCaptureTarget,
     skip_crop: bool,
 ) -> anyhow::Result<RgbImage> {
+    #[cfg_attr(target_os = "linux", allow(unused_variables))]
     if let ScreenCaptureTarget::Area { bounds, screen } = target {
         if skip_crop {
             return Ok(image);
@@ -1102,6 +1113,19 @@ fn crop_area_if_needed(
             let physical_width = display.physical_size().map(|s| s.width()).unwrap_or(1.0);
             let logical_width = display.logical_size().map(|s| s.width()).unwrap_or(1.0);
             physical_width / logical_width
+        };
+
+        #[cfg(target_os = "linux")]
+        let scale = {
+            let display = scap_targets::Display::from_id(screen)
+                .ok_or_else(|| anyhow!("Display not found"))?;
+            let physical_width = display.physical_size().map(|s| s.width()).unwrap_or(1.0);
+            let logical_width = display.logical_size().map(|s| s.width()).unwrap_or(1.0);
+            if logical_width > 0.0 {
+                physical_width / logical_width
+            } else {
+                1.0
+            }
         };
 
         let x = (bounds.position().x() * scale) as u32;
@@ -1171,4 +1195,100 @@ fn convert_ffmpeg_frame_to_image(frame: &ffmpeg::frame::Video) -> anyhow::Result
 
     RgbImage::from_raw(width as u32, height as u32, img_buffer)
         .ok_or_else(|| anyhow!("Failed to create image buffer"))
+}
+
+#[cfg(target_os = "linux")]
+fn capture_screenshot_linux(target: &ScreenCaptureTarget) -> anyhow::Result<RgbImage> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt, ImageFormat};
+    use x11rb::rust_connection::RustConnection;
+
+    let (conn, screen_num) =
+        RustConnection::connect(None).map_err(|e| anyhow!("Failed to connect to X11: {e}"))?;
+
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+
+    let (x, y, width, height) = match target {
+        ScreenCaptureTarget::Display { id } => {
+            let display =
+                scap_targets::Display::from_id(id).ok_or_else(|| anyhow!("Display not found"))?;
+
+            let bounds = display
+                .raw_handle()
+                .logical_bounds()
+                .ok_or_else(|| anyhow!("Failed to get display bounds"))?;
+
+            (
+                bounds.position().x() as i16,
+                bounds.position().y() as i16,
+                bounds.size().width() as u16,
+                bounds.size().height() as u16,
+            )
+        }
+        ScreenCaptureTarget::Window { id } => {
+            let window =
+                scap_targets::Window::from_id(id).ok_or_else(|| anyhow!("Window not found"))?;
+
+            let bounds = window
+                .raw_handle()
+                .logical_bounds()
+                .ok_or_else(|| anyhow!("Failed to get window bounds"))?;
+
+            (
+                bounds.position().x() as i16,
+                bounds.position().y() as i16,
+                bounds.size().width() as u16,
+                bounds.size().height() as u16,
+            )
+        }
+        ScreenCaptureTarget::Area { screen, bounds } => {
+            let display = scap_targets::Display::from_id(screen)
+                .ok_or_else(|| anyhow!("Display not found"))?;
+
+            let display_bounds = display
+                .raw_handle()
+                .logical_bounds()
+                .ok_or_else(|| anyhow!("Failed to get display bounds"))?;
+
+            (
+                (display_bounds.position().x() + bounds.position().x()) as i16,
+                (display_bounds.position().y() + bounds.position().y()) as i16,
+                bounds.size().width() as u16,
+                bounds.size().height() as u16,
+            )
+        }
+        ScreenCaptureTarget::CameraOnly => {
+            return Err(anyhow!("Cannot take screenshot in camera-only mode"));
+        }
+    };
+
+    let image = conn
+        .get_image(ImageFormat::Z_PIXMAP, root, x, y, width, height, !0)
+        .map_err(|e| anyhow!("Failed to get image: {e}"))?
+        .reply()
+        .map_err(|e| anyhow!("Failed to get image reply: {e}"))?;
+
+    if image.depth != 24 && image.depth != 32 {
+        return Err(anyhow!(
+            "Unsupported X11 image depth: {} (expected 24 or 32)",
+            image.depth
+        ));
+    }
+
+    let data = image.data;
+    let width = width as usize;
+    let height = height as usize;
+
+    let mut rgb_data = Vec::with_capacity(width * height * 3);
+    for chunk in data.chunks(4) {
+        if chunk.len() >= 4 {
+            rgb_data.push(chunk[2]);
+            rgb_data.push(chunk[1]);
+            rgb_data.push(chunk[0]);
+        }
+    }
+
+    RgbImage::from_raw(width as u32, height as u32, rgb_data)
+        .ok_or_else(|| anyhow!("Failed to create image from captured data"))
 }

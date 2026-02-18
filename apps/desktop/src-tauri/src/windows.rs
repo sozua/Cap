@@ -24,6 +24,7 @@ use tracing::{debug, error, instrument, warn};
 #[cfg(target_os = "macos")]
 use crate::panel_manager::{PanelManager, PanelState, PanelWindowType};
 
+use crate::camera_compat;
 use crate::{
     App, ArcLock, CameraWindowCloseGate, CameraWindowPositionGuard, RequestScreenCapturePrewarm,
     RequestSetTargetMode,
@@ -35,13 +36,39 @@ use crate::{
     target_select_overlay::WindowFocusManager,
     window_exclusion::WindowExclusion,
 };
-use cap_recording::feeds;
 
 #[cfg(target_os = "macos")]
 const DEFAULT_TRAFFIC_LIGHTS_INSET: LogicalPosition<f64> = LogicalPosition::new(12.0, 12.0);
 
 const DEFAULT_FALLBACK_DISPLAY_WIDTH: f64 = 1920.0;
 const DEFAULT_FALLBACK_DISPLAY_HEIGHT: f64 = 1080.0;
+
+#[cfg(target_os = "linux")]
+fn apply_linux_override_redirect(window: &WebviewWindow) {
+    use gtk::gdk;
+    use gtk::prelude::{GtkWindowExt, WidgetExt};
+    if scap_pipewire::is_x11_session()
+        && let Ok(gtk_window) = window.gtk_window()
+    {
+        gtk_window.set_type_hint(gdk::WindowTypeHint::Dialog);
+        gtk_window.realize();
+        if let Some(gdk_window) = gtk_window.window() {
+            gdk_window.set_override_redirect(true);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn apply_linux_override_redirect_on_main_thread(app: &AppHandle, window: &WebviewWindow) {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let w = window.clone();
+    app.run_on_main_thread(move || {
+        apply_linux_override_redirect(&w);
+        let _ = tx.send(());
+    })
+    .ok();
+    let _ = rx.await;
+}
 
 #[cfg(target_os = "macos")]
 fn is_system_dark_mode() -> bool {
@@ -81,6 +108,11 @@ fn is_system_dark_mode() -> bool {
         }
     }
     false
+}
+
+#[cfg(target_os = "linux")]
+fn is_system_dark_mode() -> bool {
+    crate::platform::linux::is_system_dark_mode()
 }
 
 fn hide_recording_windows(app: &AppHandle) {
@@ -555,6 +587,8 @@ pub enum ShowCapWindow {
     },
     InProgressRecording {
         countdown: Option<u32>,
+        #[serde(default)]
+        target_display_id: Option<DisplayId>,
     },
     Upgrade,
     ModeSelect,
@@ -760,45 +794,63 @@ impl ShowCapWindow {
 
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let state = app.state::<ArcLock<App>>();
-                    let mut app_state = state.write().await;
-
-                    let enable_native_camera_preview = GeneralSettingsStore::get(app)
-                        .ok()
-                        .and_then(|v| v.map(|v| v.enable_native_camera_preview))
-                        .unwrap_or_default();
-
-                    let shutdown_preview = if !enable_native_camera_preview {
-                        app_state.camera_preview.begin_shutdown()
-                    } else {
-                        None
+                    let should_recreate = {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let was_hidden = !window.is_visible().unwrap_or(true);
+                            if was_hidden {
+                                warn!(
+                                    "Camera window was hidden on Linux, destroying to recreate with fresh webview"
+                                );
+                                cleanup_camera_window(app, Some(&window), false, true).await;
+                            }
+                            was_hidden
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        false
                     };
 
-                    if enable_native_camera_preview && !app_state.camera_preview.is_initialized() {
-                        let camera_feed = app_state.camera_feed.clone();
-                        if let Err(err) = app_state
-                            .camera_preview
-                            .init_window(window.clone(), camera_feed)
-                            .await
-                        {
-                            error!(
-                                "Error reinitializing camera preview for existing window: {err}"
-                            );
+                    if !should_recreate {
+                        let state = app.state::<ArcLock<App>>();
+                        let mut app_state = state.write().await;
+
+                        let enable_native_camera_preview = GeneralSettingsStore::get(app)
+                            .ok()
+                            .and_then(|v| v.map(|v| v.enable_native_camera_preview))
+                            .unwrap_or_default();
+
+                        let shutdown_preview = if !enable_native_camera_preview {
+                            app_state.camera_preview.begin_shutdown()
+                        } else {
+                            None
+                        };
+
+                        if enable_native_camera_preview {
+                            let camera_feed = app_state.camera_feed.clone();
+                            if let Err(err) = app_state
+                                .camera_preview
+                                .init_window(window.clone(), camera_feed)
+                                .await
+                            {
+                                error!(
+                                    "Error reinitializing camera preview for existing window: {err}"
+                                );
+                            }
                         }
-                    }
 
-                    drop(app_state);
+                        drop(app_state);
 
-                    if let Some(rx) = shutdown_preview {
-                        let _ = tokio::time::timeout(Duration::from_millis(500), rx).await;
-                    }
+                        if let Some(rx) = shutdown_preview {
+                            let _ = tokio::time::timeout(Duration::from_millis(500), rx).await;
+                        }
 
-                    if *centered {
-                        center_camera_window(app, &window);
+                        if *centered {
+                            center_camera_window(app, &window);
+                        }
+                        window.show().ok();
+                        window.set_focus().ok();
+                        return Ok(window);
                     }
-                    window.show().ok();
-                    window.set_focus().ok();
-                    return Ok(window);
                 }
             }
         }
@@ -858,17 +910,17 @@ impl ShowCapWindow {
         }
 
         #[cfg(not(target_os = "macos"))]
-        if let Self::InProgressRecording { .. } = self {
-            if let Some(window) = self.id(app).get(app) {
-                let width = 320.0;
-                let height = 150.0;
-                let recording_monitor = CursorMonitorInfo::get();
-                let (pos_x, pos_y) = recording_monitor.bottom_center_position(width, height, 120.0);
-                let _ = window.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
-                window.show().ok();
-                window.set_focus().ok();
-                return Ok(window);
-            }
+        if let Self::InProgressRecording { .. } = self
+            && let Some(window) = self.id(app).get(app)
+        {
+            let width = 320.0;
+            let height = 150.0;
+            let recording_monitor = CursorMonitorInfo::get();
+            let (pos_x, pos_y) = recording_monitor.bottom_center_position(width, height, 120.0);
+            let _ = window.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
+            window.show().ok();
+            window.set_focus().ok();
+            return Ok(window);
         }
 
         if !matches!(self, Self::Camera { .. } | Self::InProgressRecording { .. })
@@ -885,11 +937,6 @@ impl ShowCapWindow {
             } else {
                 None
             };
-
-            match self {
-                Self::Main { .. } => {}
-                _ => {}
-            }
 
             if let Self::Main {
                 init_target_mode: Some(target_mode),
@@ -1135,7 +1182,21 @@ impl ShowCapWindow {
                     window_builder = window_builder.inner_size(100.0, 100.0).position(0.0, 0.0);
                 }
 
+                #[cfg(target_os = "linux")]
+                {
+                    let position = display.raw_handle().logical_position();
+                    let size = display.logical_size().unwrap();
+
+                    window_builder = window_builder
+                        .decorations(false)
+                        .inner_size(size.width(), size.height())
+                        .position(position.x(), position.y());
+                }
+
                 let window = window_builder.build()?;
+
+                #[cfg(target_os = "linux")]
+                apply_linux_override_redirect_on_main_thread(app, &window).await;
 
                 #[cfg(windows)]
                 {
@@ -1429,7 +1490,9 @@ impl ShowCapWindow {
                 let enable_native_camera_preview = GeneralSettingsStore::get(app)
                     .ok()
                     .and_then(|v| v.map(|v| v.enable_native_camera_preview))
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| {
+                        GeneralSettingsStore::default().enable_native_camera_preview
+                    });
 
                 {
                     let state = app.state::<ArcLock<App>>();
@@ -1470,6 +1533,11 @@ impl ShowCapWindow {
                         .transparent(true)
                         .visible(false);
 
+                    #[cfg(target_os = "linux")]
+                    {
+                        window_builder = window_builder.decorations(false);
+                    }
+
                     let window = match window_builder.build() {
                         Ok(w) => w,
                         Err(e) => {
@@ -1489,6 +1557,9 @@ impl ShowCapWindow {
                             return Err(e);
                         }
                     };
+
+                    #[cfg(target_os = "linux")]
+                    apply_linux_override_redirect(&window);
 
                     let camera_monitor = CapWindowId::Main
                         .get(app)
@@ -1559,7 +1630,7 @@ impl ShowCapWindow {
                     if let Some(id) = state.selected_camera_id.clone()
                         && !state.camera_in_use
                     {
-                        match state.camera_feed.ask(feeds::camera::SetInput { id }).await {
+                        match state.camera_feed.ask(camera_compat::SetInput { id }).await {
                             Ok(ready_future) => {
                                 if let Err(err) = ready_future.await {
                                     error!("Camera failed to initialize: {err}");
@@ -1693,6 +1764,12 @@ impl ShowCapWindow {
                 #[cfg(windows)]
                 let position = display.raw_handle().physical_position().unwrap();
 
+                #[cfg(target_os = "linux")]
+                let position = display
+                    .raw_handle()
+                    .physical_position()
+                    .unwrap_or(scap_targets::bounds::PhysicalPosition::new(0.0, 0.0));
+
                 let bounds = display.physical_size().unwrap();
 
                 let mut window_builder = self
@@ -1711,6 +1788,7 @@ impl ShowCapWindow {
 
                 let window = window_builder.build()?;
 
+                #[cfg(not(target_os = "linux"))]
                 window.set_ignore_cursor_events(true).unwrap();
 
                 #[cfg(target_os = "macos")]
@@ -1755,7 +1833,17 @@ impl ShowCapWindow {
                         .position(bounds.position().x(), bounds.position().y());
                 }
 
+                #[cfg(target_os = "linux")]
+                if let Some(bounds) = display.raw_handle().logical_bounds() {
+                    window_builder = window_builder
+                        .inner_size(bounds.size().width(), bounds.size().height())
+                        .position(bounds.position().x(), bounds.position().y());
+                }
+
                 let window = window_builder.build()?;
+
+                #[cfg(target_os = "linux")]
+                apply_linux_override_redirect_on_main_thread(app, &window).await;
 
                 #[cfg(target_os = "macos")]
                 crate::platform::set_window_level(
@@ -1775,40 +1863,37 @@ impl ShowCapWindow {
 
                 window
             }
-            Self::InProgressRecording { countdown } => {
+            Self::InProgressRecording {
+                countdown,
+                target_display_id,
+            } => {
                 let width = 320.0;
                 let height = 150.0;
 
                 let title = CapWindowId::RecordingControls.title();
                 let should_protect = should_protect_window(app, &title);
 
+                let target_monitor = target_display_id
+                    .as_ref()
+                    .and_then(scap_targets::Display::from_id)
+                    .and_then(|d| {
+                        let bounds = d.raw_handle().logical_bounds()?;
+                        Some(CursorMonitorInfo {
+                            x: bounds.position().x(),
+                            y: bounds.position().y(),
+                            width: bounds.size().width(),
+                            height: bounds.size().height(),
+                        })
+                    });
+
                 #[cfg(target_os = "macos")]
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory)
                     .ok();
 
-                #[cfg(target_os = "macos")]
-                let window = {
-                    self.window_builder(app, "/in-progress-recording")
-                        .maximized(false)
-                        .resizable(false)
-                        .fullscreen(false)
-                        .shadow(false)
-                        .always_on_top(true)
-                        .transparent(true)
-                        .visible_on_all_workspaces(true)
-                        .content_protected(should_protect)
-                        .inner_size(width, height)
-                        .skip_taskbar(true)
-                        .visible(false)
-                        .initialization_script(format!(
-                            "window.COUNTDOWN = {};",
-                            countdown.unwrap_or_default()
-                        ))
-                        .build()?
-                };
+                let placement_monitor = target_monitor.as_ref().unwrap_or(&cursor_monitor);
+                let (pos_x, pos_y) = placement_monitor.bottom_center_position(width, height, 120.0);
 
-                #[cfg(windows)]
-                let window = self
+                let mut builder = self
                     .window_builder(app, "/in-progress-recording")
                     .maximized(false)
                     .resizable(false)
@@ -1819,15 +1904,36 @@ impl ShowCapWindow {
                     .visible_on_all_workspaces(true)
                     .content_protected(should_protect)
                     .inner_size(width, height)
-                    .skip_taskbar(false)
                     .initialization_script(format!(
                         "window.COUNTDOWN = {};",
                         countdown.unwrap_or_default()
-                    ))
-                    .build()?;
+                    ));
 
-                let (pos_x, pos_y) = cursor_monitor.bottom_center_position(width, height, 120.0);
+                #[cfg(target_os = "macos")]
+                {
+                    builder = builder.skip_taskbar(true).visible(false);
+                }
+
+                #[cfg(windows)]
+                {
+                    builder = builder.skip_taskbar(false);
+                }
+
+                #[cfg(target_os = "linux")]
+                {
+                    builder = builder
+                        .skip_taskbar(true)
+                        .decorations(false)
+                        .position(pos_x, pos_y);
+                }
+
+                let window = builder.build()?;
+
+                #[cfg(not(target_os = "linux"))]
                 let _ = window.set_position(tauri::LogicalPosition::new(pos_x, pos_y));
+
+                #[cfg(target_os = "linux")]
+                apply_linux_override_redirect_on_main_thread(app, &window).await;
 
                 debug!(
                     "InProgressRecording window: cursor_monitor=({}, {}, {}, {}), pos=({}, {})",
@@ -1914,13 +2020,23 @@ impl ShowCapWindow {
                     fake_window::spawn_fake_window_listener(app.clone(), window.clone());
                 }
 
+                #[cfg(target_os = "linux")]
+                {
+                    let show_result = window.show();
+                    debug!(
+                        "InProgressRecording window.show() result: {:?}",
+                        show_result
+                    );
+                    window.set_focus().ok();
+                }
+
                 window
             }
             Self::RecordingsOverlay => {
                 let title = CapWindowId::RecordingsOverlay.title();
                 let should_protect = should_protect_window(app, &title);
 
-                let window = self
+                let mut builder = self
                     .window_builder(app, "/recordings-overlay")
                     .maximized(false)
                     .resizable(false)
@@ -1928,17 +2044,33 @@ impl ShowCapWindow {
                     .shadow(false)
                     .always_on_top(true)
                     .visible_on_all_workspaces(true)
-                    .accept_first_mouse(true)
                     .content_protected(should_protect)
                     .inner_size(cursor_monitor.width, cursor_monitor.height)
                     .skip_taskbar(true)
-                    .transparent(true)
-                    .build()?;
+                    .transparent(true);
 
+                #[cfg(not(target_os = "linux"))]
+                {
+                    builder = builder.accept_first_mouse(true);
+                }
+
+                #[cfg(target_os = "linux")]
+                {
+                    builder = builder
+                        .decorations(false)
+                        .position(cursor_monitor.x, cursor_monitor.y);
+                }
+
+                let window = builder.build()?;
+
+                #[cfg(not(target_os = "linux"))]
                 let _ = window.set_position(tauri::LogicalPosition::new(
                     cursor_monitor.x,
                     cursor_monitor.y,
                 ));
+
+                #[cfg(target_os = "linux")]
+                apply_linux_override_redirect_on_main_thread(app, &window).await;
 
                 #[cfg(target_os = "macos")]
                 {
@@ -1973,6 +2105,7 @@ impl ShowCapWindow {
                     .ok();
                 }
 
+                #[cfg(not(target_os = "linux"))]
                 fake_window::spawn_fake_window_listener(app.clone(), window.clone());
 
                 window
@@ -2239,6 +2372,30 @@ impl MonitorExt for Display {
         }
 
         #[cfg(windows)]
+        {
+            let Some(bounds) = self.raw_handle().physical_bounds() else {
+                return false;
+            };
+
+            let left = bounds.position().x() as i32;
+            let right = left + bounds.size().width() as i32;
+            let top = bounds.position().y() as i32;
+            let bottom = top + bounds.size().height() as i32;
+
+            [
+                (position.x, position.y),
+                (position.x + size.width as i32, position.y),
+                (position.x, position.y + size.height as i32),
+                (
+                    position.x + size.width as i32,
+                    position.y + size.height as i32,
+                ),
+            ]
+            .into_iter()
+            .any(|(x, y)| x >= left && x < right && y >= top && y < bottom)
+        }
+
+        #[cfg(target_os = "linux")]
         {
             let Some(bounds) = self.raw_handle().physical_bounds() else {
                 return false;

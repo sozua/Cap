@@ -68,14 +68,26 @@ pub async fn open_target_select_overlays(
 
     let display_ids = if let Some(display_id) = resolved_specific_display_id.clone() {
         vec![display_id]
-    } else if let Some(display) = focused_target.as_ref().and_then(|t| t.display()) {
-        vec![display.id()]
     } else {
-        let displays = Display::list();
-        if displays.is_empty() {
-            vec![Display::primary().id()]
+        #[cfg(not(target_os = "linux"))]
+        if let Some(display) = focused_target.as_ref().and_then(|t| t.display()) {
+            vec![display.id()]
         } else {
-            displays.into_iter().map(|display| display.id()).collect()
+            let displays = Display::list();
+            if displays.is_empty() {
+                vec![Display::primary().id()]
+            } else {
+                displays.into_iter().map(|display| display.id()).collect()
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(display) = focused_target.as_ref().and_then(|t| t.display()) {
+            vec![display.id()]
+        } else if let Some(cursor_display) = Display::get_containing_cursor() {
+            vec![cursor_display.id()]
+        } else {
+            vec![Display::primary().id()]
         }
     };
 
@@ -171,19 +183,53 @@ pub async fn open_target_select_overlays(
         let app = app.clone();
 
         async move {
+            #[cfg(target_os = "linux")]
+            let cap_window_titles: Vec<String> = app
+                .webview_windows()
+                .keys()
+                .filter_map(|label| CapWindowId::from_str(label).ok().map(|id| id.title()))
+                .collect();
+
             loop {
                 {
                     let display = focused_target
                         .as_ref()
                         .map(|v| v.display())
                         .unwrap_or_else(scap_targets::Display::get_containing_cursor);
+
+                    #[cfg(target_os = "linux")]
+                    let window = focused_target.as_ref().map_or_else(
+                        || {
+                            scap_targets::Window::list_containing_cursor()
+                                .into_iter()
+                                .rfind(|w| {
+                                    !should_skip_window(w, &window_exclusions)
+                                        && !w.name().is_some_and(|name| {
+                                            cap_window_titles.iter().any(|t| t == &name)
+                                        })
+                                })
+                        },
+                        |v| v.window().and_then(|id| scap_targets::Window::from_id(&id)),
+                    );
+
+                    #[cfg(not(target_os = "linux"))]
                     let window = focused_target
                         .as_ref()
                         .map(|v| v.window().and_then(|id| scap_targets::Window::from_id(&id)))
                         .unwrap_or_else(scap_targets::Window::get_topmost_at_cursor);
 
+                    #[cfg(target_os = "linux")]
+                    let effective_display_id = window
+                        .as_ref()
+                        .and_then(|w| w.display())
+                        .map(|d| d.id())
+                        .or_else(|| display.map(|d| d.id()));
+
+                    #[cfg(not(target_os = "linux"))]
+                    let effective_display_id = display.map(|d| d.id());
+
                     let _ = TargetUnderCursor {
-                        display_id: display.map(|d| d.id()),
+                        display_id: effective_display_id,
                         window: window.and_then(|w| {
                             if should_skip_window(&w, &window_exclusions) {
                                 return None;
@@ -344,15 +390,48 @@ pub async fn display_information(display_id: &str) -> Result<DisplayInformation,
 
 #[specta::specta]
 #[tauri::command]
+#[instrument(skip(app))]
+pub async fn move_camera_to_display(app: AppHandle, display_id: &str) -> Result<(), String> {
+    let camera_window = CapWindowId::Camera
+        .get(&app)
+        .ok_or("Camera window not found")?;
+
+    let display_id = display_id
+        .parse::<DisplayId>()
+        .map_err(|err| format!("Invalid display ID: {err}"))?;
+    let display = Display::from_id(&display_id).ok_or("Display not found")?;
+    let bounds = display
+        .raw_handle()
+        .logical_bounds()
+        .ok_or("Display has no bounds")?;
+
+    let camera_size = camera_window.outer_size().map_err(|e| e.to_string())?;
+    let scale = camera_window.scale_factor().unwrap_or(1.0);
+    let logical_width = camera_size.width as f64 / scale;
+    let logical_height = camera_size.height as f64 / scale;
+    let pos_x = bounds.position().x() + bounds.size().width() - logical_width - 100.0;
+    let pos_y = bounds.position().y() + bounds.size().height() - logical_height - 100.0;
+
+    app.state::<crate::CameraWindowPositionGuard>()
+        .ignore_for(1000);
+    camera_window
+        .set_position(tauri::LogicalPosition::new(pos_x, pos_y))
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+#[specta::specta]
+#[tauri::command]
 #[instrument]
 pub async fn focus_window(window_id: WindowId) -> Result<(), String> {
-    let window = Window::from_id(&window_id).ok_or("Window not found")?;
+    let _window = Window::from_id(&window_id).ok_or("Window not found")?;
 
     #[cfg(target_os = "macos")]
     {
         use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 
-        let pid = window
+        let pid = _window
             .raw_handle()
             .owner_pid()
             .ok_or("Could not get window owner PID")?;
@@ -373,7 +452,7 @@ pub async fn focus_window(window_id: WindowId) -> Result<(), String> {
             ShowWindow, WINDOWPLACEMENT,
         };
 
-        let hwnd = window.raw_handle().inner();
+        let hwnd = _window.raw_handle().inner();
 
         unsafe {
             // Only restore if the window is actually minimized

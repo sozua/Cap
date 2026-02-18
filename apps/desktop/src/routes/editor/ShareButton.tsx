@@ -29,8 +29,6 @@ function ShareButton() {
 		mutationFn: async () => {
 			setUploadState({ type: "idle" });
 
-			console.log("Starting upload process...");
-
 			// Check authentication first
 			const existingAuth = await authStore.get();
 			if (!existingAuth) {
@@ -54,7 +52,6 @@ function ShareButton() {
 			}
 
 			const uploadChannel = new Channel<UploadProgress>((progress) => {
-				console.log("Upload progress:", progress);
 				setUploadState(
 					produce((state) => {
 						if (state.type !== "uploading") return;
@@ -67,8 +64,6 @@ function ShareButton() {
 			setUploadState({ type: "starting" });
 
 			// Setup progress listener before starting upload
-
-			console.log("Starting actual upload...");
 
 			await exportVideo(
 				projectPath,

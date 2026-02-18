@@ -1691,6 +1691,9 @@ function Page() {
 					)}
 					data-tauri-drag-region
 				>
+					{ostype() !== "macos" && (
+						<div class="flex-1" data-tauri-drag-region />
+					)}
 					<div class="flex gap-1 items-center" data-tauri-drag-region>
 						<Tooltip content={<span>Settings</span>}>
 							<button

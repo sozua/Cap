@@ -140,7 +140,12 @@ impl H264EncoderBuilder {
                 Ok(encoder) => {
                     let is_hardware = matches!(
                         codec_name.as_str(),
-                        "h264_videotoolbox" | "h264_nvenc" | "h264_qsv" | "h264_amf" | "h264_mf"
+                        "h264_videotoolbox"
+                            | "h264_nvenc"
+                            | "h264_qsv"
+                            | "h264_amf"
+                            | "h264_mf"
+                            | "h264_vaapi"
                     );
                     let fps =
                         input_config.frame_rate.0 as f32 / input_config.frame_rate.1.max(1) as f32;
@@ -512,6 +517,8 @@ const QSV_4K_MAX_FPS: f64 = 90.0;
 const QSV_1080P_MAX_FPS: f64 = 300.0;
 const AMF_4K_MAX_FPS: f64 = 100.0;
 const AMF_1080P_MAX_FPS: f64 = 350.0;
+const VAAPI_4K_MAX_FPS: f64 = 80.0;
+const VAAPI_1080P_MAX_FPS: f64 = 250.0;
 
 const PIXELS_4K: f64 = 3840.0 * 2160.0;
 const PIXELS_1080P: f64 = 1920.0 * 1080.0;
@@ -524,6 +531,7 @@ fn estimate_hw_encoder_max_fps(encoder_name: &str, width: u32, height: u32) -> f
         "h264_nvenc" => (NVENC_4K_MAX_FPS, NVENC_1080P_MAX_FPS),
         "h264_qsv" => (QSV_4K_MAX_FPS, QSV_1080P_MAX_FPS),
         "h264_amf" | "h264_mf" => (AMF_4K_MAX_FPS, AMF_1080P_MAX_FPS),
+        "h264_vaapi" => (VAAPI_4K_MAX_FPS, VAAPI_1080P_MAX_FPS),
         _ => return f64::MAX,
     };
 
@@ -587,6 +595,22 @@ fn requires_software_encoder(config: &VideoInfo, preset: H264Preset) -> bool {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        let max_hw_fps = estimate_hw_encoder_max_fps("h264_vaapi", config.width, config.height);
+        let headroom_factor = 0.9;
+        if fps > max_hw_fps * headroom_factor {
+            debug!(
+                width = config.width,
+                height = config.height,
+                target_fps = fps,
+                hw_max_fps = max_hw_fps,
+                "Target FPS exceeds VAAPI capability, using software encoder"
+            );
+            return true;
+        }
+    }
+
     false
 }
 
@@ -624,9 +648,9 @@ fn get_default_encoder_priority(_config: &VideoInfo) -> &'static [&'static str] 
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
     {
-        &["libx264"]
+        &["h264_vaapi", "h264_nvenc", "h264_qsv", "libx264"]
     }
 }
 
@@ -721,6 +745,11 @@ fn get_codec_and_options(
                 options.set("hw_encoding", "true");
                 options.set("scenario", "4");
                 options.set("quality", "1");
+                options.set("g", &keyframe_interval_str);
+            }
+            "h264_vaapi" => {
+                options.set("rc_mode", "VBR");
+                options.set("quality", "4");
                 options.set("g", &keyframe_interval_str);
             }
             "libx264" => {

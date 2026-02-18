@@ -1,8 +1,7 @@
-use anyhow::{Context, anyhow};
-use cap_recording::{
-    FFmpegVideoFrame,
-    feeds::{self, camera::CameraFeed},
-};
+use crate::camera_compat::CameraFeed;
+use anyhow::Context;
+use anyhow::anyhow;
+use cap_recording::{FFmpegVideoFrame, feeds};
 use ffmpeg::{
     format::{self, Pixel},
     frame,
@@ -18,14 +17,16 @@ use std::{
     },
     thread,
 };
-use tauri::{LogicalPosition, LogicalSize, PhysicalSize, WebviewWindow};
+use tauri::WebviewWindow;
+use tauri::{LogicalPosition, LogicalSize, PhysicalSize};
 use tokio::{
     runtime::Runtime,
     sync::{broadcast, oneshot},
     task::LocalSet,
     time::{Duration, Instant},
 };
-use tracing::{error, info, trace, warn};
+use tracing::error;
+use tracing::{info, trace, warn};
 use wgpu::{CompositeAlphaMode, SurfaceTexture};
 
 static TOOLBAR_HEIGHT: f32 = 56.0;
@@ -74,6 +75,7 @@ pub struct CameraPreviewManager {
     wgpu_instance: wgpu::Instance,
 }
 
+#[allow(dead_code)]
 impl CameraPreviewManager {
     pub fn new(app: &tauri::AppHandle) -> Self {
         Self {
@@ -361,8 +363,16 @@ impl InitializedCameraPreview {
         window
             .run_on_main_thread({
                 let window = window.clone();
-                let instance = instance.clone();
+                let _instance = instance.clone();
                 move || {
+                    #[cfg(target_os = "linux")]
+                    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                        backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+                        ..Default::default()
+                    });
+                    #[cfg(not(target_os = "linux"))]
+                    let instance = instance;
+
                     let surface = instance.create_surface(window.clone());
                     tx.send(surface).ok();
                 }
@@ -768,7 +778,9 @@ impl Renderer {
                         let output_height = (1280.0 / aspect_ratio) as u32;
 
                         let resampler_frame = resampler_frame
-                            .get_or_init((output_width, output_height), frame::Video::empty);
+                            .get_or_init((output_width, output_height), || {
+                                frame::Video::new(format::Pixel::RGBA, output_width, output_height)
+                            });
 
                         scaler.cached(
                             frame.inner.format(),

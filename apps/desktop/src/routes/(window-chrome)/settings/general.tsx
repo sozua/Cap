@@ -572,6 +572,7 @@ function Inner(props: { initialStore: GeneralSettingsStore | null }) {
 					onReset={handleResetExclusions}
 					isLoading={windows.loading}
 					isWindows={ostype === "windows"}
+					isLinux={ostype === "linux"}
 				/>
 
 				<ServerURLSetting
@@ -860,9 +861,10 @@ function ExcludedWindowsCard(props: {
 	onReset: () => Promise<void>;
 	isLoading: boolean;
 	isWindows: boolean;
+	isLinux: boolean;
 }) {
 	const hasExclusions = () => props.excludedWindows.length > 0;
-	const canAdd = () => !props.isLoading;
+	const canAdd = () => !props.isLoading && !props.isLinux;
 
 	const handleAddClick = async (event: MouseEvent) => {
 		event.preventDefault();
@@ -932,68 +934,78 @@ function ExcludedWindowsCard(props: {
 							limitations.
 						</p>
 					</Show>
-				</div>
-				<div class="flex flex-shrink-0 gap-2">
-					<Button
-						variant="gray"
-						size="sm"
-						disabled={props.isLoading}
-						onClick={() => {
-							if (props.isLoading) return;
-							void props.onReset();
-						}}
-					>
-						Reset to Default
-					</Button>
-					<Button
-						variant="dark"
-						size="sm"
-						disabled={!canAdd()}
-						onClick={(e) => void handleAddClick(e)}
-						class="flex items-center gap-2"
-					>
-						<IconLucidePlus class="size-4" />
-						Add
-					</Button>
-				</div>
-			</div>
-			<Show when={!props.isLoading} fallback={<ExcludedWindowsSkeleton />}>
-				<Show
-					when={hasExclusions()}
-					fallback={
-						<p class="text-xs text-gray-10">
-							No windows are currently excluded.
+					<Show when={props.isLinux}>
+						<p class="text-xs text-gray-9">
+							<span class="font-medium text-gray-11">Note:</span> Window
+							exclusion is not yet available on Linux.
 						</p>
-					}
-				>
-					<div class="flex flex-wrap gap-2">
-						<For each={props.excludedWindows}>
-							{(entry, index) => (
-								<div class="group flex items-center gap-2 rounded-full border border-gray-4 bg-gray-3 px-3 py-1.5">
-									<div class="flex flex-col leading-tight">
-										<span class="text-sm text-gray-12">
-											{getExclusionPrimaryLabel(entry)}
-										</span>
-										<Show when={getExclusionSecondaryLabel(entry)}>
-											{(label) => (
-												<span class="text-[0.65rem] text-gray-9">
-													{label()}
-												</span>
-											)}
-										</Show>
-									</div>
-									<button
-										type="button"
-										class="flex items-center justify-center rounded-full bg-gray-4/70 text-gray-11 transition-colors hover:bg-gray-5 hover:text-gray-12 size-6"
-										onClick={() => void props.onRemove(index())}
-										aria-label="Remove excluded window"
-									>
-										<IconLucideX class="size-3" />
-									</button>
-								</div>
-							)}
-						</For>
+					</Show>
+				</div>
+				<Show when={!props.isLinux}>
+					<div class="flex flex-shrink-0 gap-2">
+						<Button
+							variant="gray"
+							size="sm"
+							disabled={props.isLoading}
+							onClick={() => {
+								if (props.isLoading) return;
+								void props.onReset();
+							}}
+						>
+							Reset to Default
+						</Button>
+						<Button
+							variant="dark"
+							size="sm"
+							disabled={!canAdd()}
+							onClick={(e) => void handleAddClick(e)}
+							class="flex items-center gap-2"
+						>
+							<IconLucidePlus class="size-4" />
+							Add
+						</Button>
 					</div>
+				</Show>
+			</div>
+			<Show when={!props.isLinux}>
+				<Show when={!props.isLoading} fallback={<ExcludedWindowsSkeleton />}>
+					<Show
+						when={hasExclusions()}
+						fallback={
+							<p class="text-xs text-gray-10">
+								No windows are currently excluded.
+							</p>
+						}
+					>
+						<div class="flex flex-wrap gap-2">
+							<For each={props.excludedWindows}>
+								{(entry, index) => (
+									<div class="group flex items-center gap-2 rounded-full border border-gray-4 bg-gray-3 px-3 py-1.5">
+										<div class="flex flex-col leading-tight">
+											<span class="text-sm text-gray-12">
+												{getExclusionPrimaryLabel(entry)}
+											</span>
+											<Show when={getExclusionSecondaryLabel(entry)}>
+												{(label) => (
+													<span class="text-[0.65rem] text-gray-9">
+														{label()}
+													</span>
+												)}
+											</Show>
+										</div>
+										<button
+											type="button"
+											class="flex items-center justify-center rounded-full bg-gray-4/70 text-gray-11 transition-colors hover:bg-gray-5 hover:text-gray-12 size-6"
+											onClick={() => void props.onRemove(index())}
+											aria-label="Remove excluded window"
+										>
+											<IconLucideX class="size-3" />
+										</button>
+									</div>
+								)}
+							</For>
+						</div>
+					</Show>
 				</Show>
 			</Show>
 		</div>

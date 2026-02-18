@@ -500,10 +500,9 @@ pub fn estimate_input_latency(
         windows::estimate_input_latency(sample_rate, buffer_size_frames, device_name)
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = device_name;
-        InputLatencyInfo::from_buffer_only(sample_rate, buffer_size_frames)
+        linux::estimate_input_latency(sample_rate, buffer_size_frames, device_name)
     }
 }
 
@@ -900,6 +899,139 @@ mod windows {
                     device = ?device_name,
                     latency_ms = WIRELESS_MIN_LATENCY_SECS * 1000.0,
                     "Using wireless latency for audio device"
+                );
+                WIRELESS_MIN_LATENCY_SECS
+            }
+            _ => 0.01,
+        };
+
+        InputLatencyInfo::new(device_latency_secs, buffer_latency_secs, transport_kind)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn detects_airpods() {
+            assert!(is_likely_bluetooth_device("AirPods Pro"));
+            assert!(is_likely_bluetooth_device("airpods"));
+        }
+
+        #[test]
+        fn detects_generic_bluetooth() {
+            assert!(is_likely_bluetooth_device("Bluetooth Headset"));
+            assert!(is_likely_bluetooth_device("BT Audio"));
+        }
+
+        #[test]
+        fn does_not_detect_wired() {
+            assert!(!is_likely_bluetooth_device("Realtek HD Audio"));
+            assert!(!is_likely_bluetooth_device("USB Microphone"));
+            assert!(!is_likely_bluetooth_device("Blue Yeti"));
+        }
+
+        #[test]
+        fn wireless_mic_gets_higher_latency() {
+            let wireless = estimate_input_latency(48000, 1024, Some("AirPods Pro"));
+            let wired = estimate_input_latency(48000, 1024, Some("USB Microphone"));
+
+            assert!(wireless.device_latency_secs >= WIRELESS_MIN_LATENCY_SECS);
+            assert!(wired.device_latency_secs < WIRELESS_MIN_LATENCY_SECS);
+            assert!(wireless.total_latency_secs > wired.total_latency_secs);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{InputLatencyInfo, OutputTransportKind, WIRELESS_MIN_LATENCY_SECS};
+    use tracing::debug;
+
+    const BLUETOOTH_DEVICE_PATTERNS: &[&str] = &[
+        "airpod",
+        "bluetooth",
+        "bt ",
+        "wireless",
+        "bose",
+        "sony wh",
+        "sony wf",
+        "jabra",
+        "beats",
+        "galaxy buds",
+        "pixel buds",
+        "anker",
+        "jbl ",
+        "soundcore",
+        "tozo",
+        "raycon",
+        "skullcandy",
+        "sennheiser momentum",
+        "audio-technica ath-m50xbt",
+        "marshall",
+        "b&o",
+        "bang & olufsen",
+        "shokz",
+        "aftershokz",
+    ];
+
+    fn is_likely_bluetooth_device(device_name: &str) -> bool {
+        let lower = device_name.to_lowercase();
+        BLUETOOTH_DEVICE_PATTERNS
+            .iter()
+            .any(|pattern| lower.contains(pattern))
+    }
+
+    fn detect_transport_from_name(device_name: &str) -> OutputTransportKind {
+        if is_likely_bluetooth_device(device_name) {
+            debug!(
+                device = %device_name,
+                "Detected likely Bluetooth audio device via name pattern matching"
+            );
+            return OutputTransportKind::Wireless;
+        }
+
+        if let Ok(entries) = std::fs::read_dir("/sys/class/bluetooth") {
+            for entry in entries.flatten() {
+                let path = entry.path().join("name");
+                if let Ok(bt_name) = std::fs::read_to_string(&path) {
+                    let bt_name = bt_name.trim().to_lowercase();
+                    if !bt_name.is_empty() && device_name.to_lowercase().contains(&bt_name) {
+                        debug!(
+                            device = %device_name,
+                            bt_device = %bt_name,
+                            "Detected Bluetooth audio device via sysfs"
+                        );
+                        return OutputTransportKind::Wireless;
+                    }
+                }
+            }
+        }
+
+        OutputTransportKind::Unknown
+    }
+
+    pub fn estimate_input_latency(
+        sample_rate: u32,
+        buffer_size_frames: u32,
+        device_name: Option<&str>,
+    ) -> InputLatencyInfo {
+        if sample_rate == 0 {
+            return InputLatencyInfo::new(0.0, 0.0, OutputTransportKind::Unknown);
+        }
+
+        let buffer_latency_secs = buffer_size_frames as f64 / sample_rate as f64;
+
+        let transport_kind = device_name
+            .map(detect_transport_from_name)
+            .unwrap_or(OutputTransportKind::Unknown);
+
+        let device_latency_secs = match transport_kind {
+            OutputTransportKind::Wireless => {
+                debug!(
+                    device = ?device_name,
+                    latency_ms = WIRELESS_MIN_LATENCY_SECS * 1000.0,
+                    "Using wireless latency floor for Linux audio device"
                 );
                 WIRELESS_MIN_LATENCY_SECS
             }

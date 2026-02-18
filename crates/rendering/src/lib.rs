@@ -19,6 +19,7 @@ use spring_mass_damper::SpringMassDamperSimulationConfig;
 use std::{collections::HashMap, sync::Arc};
 use std::{path::PathBuf, time::Instant};
 use tokio::sync::mpsc;
+use tracing::debug;
 
 mod composite_frame;
 mod coord;
@@ -196,6 +197,11 @@ impl RecordingSegmentDecoders {
         needs_camera: bool,
         offsets: ClipOffsets,
     ) -> Option<DecodedSegmentFrames> {
+        debug!(
+            segment_time,
+            needs_camera, "get_frames: starting decode request"
+        );
+
         let camera_request_time = segment_time + offsets.camera;
         let (screen, camera) = tokio::join!(
             self.screen.get_frame(segment_time),
@@ -210,6 +216,17 @@ impl RecordingSegmentDecoders {
         );
 
         let camera_frame = camera.flatten();
+
+        if screen.is_none() {
+            debug!(segment_time, "get_frames: screen frame was None");
+            return None;
+        }
+
+        debug!(
+            segment_time,
+            has_camera = camera_frame.is_some(),
+            "get_frames: decode completed successfully"
+        );
 
         Some(DecodedSegmentFrames {
             screen_frame: screen?,

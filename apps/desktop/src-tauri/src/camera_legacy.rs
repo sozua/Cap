@@ -3,6 +3,7 @@ use std::time::Instant;
 use cap_recording::FFmpegVideoFrame;
 use flume::Sender;
 use tokio_util::sync::CancellationToken;
+use tracing::{debug, error};
 
 use crate::frame_ws::{WSFrame, create_frame_ws};
 
@@ -28,22 +29,31 @@ pub async fn create_camera_preview_ws() -> (Sender<FFmpegVideoFrame>, u16, Cance
                         converter
                     }
                     _ => {
-                        &mut converter
-                            .insert((
-                                frame.format(),
-                                ffmpeg::software::scaling::Context::get(
-                                    frame.format(),
-                                    frame.width(),
-                                    frame.height(),
-                                    Pixel::RGBA,
-                                    1280,
-                                    (1280.0 / (frame.width() as f64 / frame.height() as f64))
-                                        as u32,
-                                    ffmpeg::software::scaling::flag::Flags::FAST_BILINEAR,
-                                )
-                                .unwrap(),
-                            ))
-                            .1
+                        let target_height =
+                            (1280.0 / (frame.width() as f64 / frame.height() as f64)) as u32;
+                        debug!(
+                            "camera_legacy: creating new converter {}x{} {:?} -> 1280x{} RGBA",
+                            frame.width(),
+                            frame.height(),
+                            frame.format(),
+                            target_height,
+                        );
+                        let ctx = match ffmpeg::software::scaling::Context::get(
+                            frame.format(),
+                            frame.width(),
+                            frame.height(),
+                            Pixel::RGBA,
+                            1280,
+                            target_height,
+                            ffmpeg::software::scaling::flag::Flags::FAST_BILINEAR,
+                        ) {
+                            Ok(ctx) => ctx,
+                            Err(e) => {
+                                error!("camera_legacy: failed to create scaling context: {e}");
+                                continue;
+                            }
+                        };
+                        &mut converter.insert((frame.format(), ctx)).1
                     }
                 };
 
@@ -53,7 +63,10 @@ pub async fn create_camera_preview_ws() -> (Sender<FFmpegVideoFrame>, u16, Cance
                     converter.output().height,
                 );
 
-                converter.run(&frame, &mut new_frame).unwrap();
+                if let Err(e) = converter.run(&frame, &mut new_frame) {
+                    error!("camera_legacy: converter.run failed: {e}");
+                    continue;
+                }
 
                 frame = new_frame;
             }

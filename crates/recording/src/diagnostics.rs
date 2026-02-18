@@ -541,3 +541,188 @@ pub use windows_impl::*;
 
 #[cfg(target_os = "macos")]
 pub use macos_impl::*;
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use serde::Serialize;
+    use specta::Type;
+    use std::path::Path;
+
+    #[derive(Debug, Clone, Serialize, Type)]
+    #[serde(rename_all = "camelCase")]
+    pub struct SystemDiagnostics {
+        pub linux_version: Option<String>,
+        pub session_type: String,
+        pub is_wayland: bool,
+        pub is_x11: bool,
+        pub pipewire_available: bool,
+        pub portal_available: bool,
+        pub pulse_audio_available: bool,
+        pub available_encoders: Vec<String>,
+        pub screen_capture_supported: bool,
+        pub camera_count: u32,
+        pub gpu_renderer: Option<String>,
+    }
+
+    pub fn collect_diagnostics() -> SystemDiagnostics {
+        let linux_version = get_linux_version();
+        let is_wayland = scap_pipewire::is_wayland_session();
+        let is_x11 = scap_pipewire::is_x11_session();
+        let session_type = if is_wayland {
+            "wayland".to_string()
+        } else if is_x11 {
+            "x11".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        let pipewire_available = check_pipewire_available();
+        let portal_available = check_portal_available();
+        let pulse_audio_available = check_pulse_audio_available();
+        let available_encoders = get_available_encoders();
+        let screen_capture_supported = is_x11 || (pipewire_available && portal_available);
+        let camera_count = count_cameras();
+        let gpu_renderer = get_gpu_renderer();
+
+        tracing::info!("System Diagnostics:");
+        if let Some(ref ver) = linux_version {
+            tracing::info!("  Linux: {}", ver);
+        }
+        tracing::info!(
+            "  Session: {} (wayland={}, x11={})",
+            session_type,
+            is_wayland,
+            is_x11
+        );
+        tracing::info!(
+            "  PipeWire: {}, Portal: {}, PulseAudio: {}",
+            pipewire_available,
+            portal_available,
+            pulse_audio_available
+        );
+        tracing::info!("  Screen capture supported: {}", screen_capture_supported);
+        tracing::info!("  Encoders: {:?}", available_encoders);
+        tracing::info!("  Cameras: {}", camera_count);
+        if let Some(ref gpu) = gpu_renderer {
+            tracing::info!("  GPU: {}", gpu);
+        }
+
+        SystemDiagnostics {
+            linux_version,
+            session_type,
+            is_wayland,
+            is_x11,
+            pipewire_available,
+            portal_available,
+            pulse_audio_available,
+            available_encoders,
+            screen_capture_supported,
+            camera_count,
+            gpu_renderer,
+        }
+    }
+
+    fn get_linux_version() -> Option<String> {
+        std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|contents| {
+                contents.lines().find_map(|line| {
+                    line.strip_prefix("PRETTY_NAME=")
+                        .map(|v| v.trim_matches('"').to_string())
+                })
+            })
+    }
+
+    fn check_pipewire_available() -> bool {
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        if runtime_dir.is_empty() {
+            return false;
+        }
+        Path::new(&format!("{}/pipewire-0", runtime_dir)).exists()
+    }
+
+    fn check_portal_available() -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = futures::executor::block_on(scap_pipewire::check_portal_available());
+            let _ = tx.send(result);
+        });
+        rx.recv().unwrap_or(false)
+    }
+
+    fn check_pulse_audio_available() -> bool {
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+        if runtime_dir.is_empty() {
+            return false;
+        }
+        Path::new(&format!("{}/pulse/native", runtime_dir)).exists()
+    }
+
+    fn get_available_encoders() -> Vec<String> {
+        let candidates = [
+            "h264_nvenc",
+            "h264_vaapi",
+            "h264_v4l2m2m",
+            "libx264",
+            "hevc_nvenc",
+            "hevc_vaapi",
+            "libx265",
+        ];
+
+        candidates
+            .iter()
+            .filter(|name| ffmpeg::encoder::find_by_name(name).is_some())
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    fn count_cameras() -> u32 {
+        let Ok(entries) = std::fs::read_dir("/dev") else {
+            return 0;
+        };
+        entries
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("video"))
+            })
+            .count() as u32
+    }
+
+    fn get_gpu_renderer() -> Option<String> {
+        let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+            return None;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("card") || name_str.contains('-') {
+                continue;
+            }
+            let uevent_path = entry.path().join("device/uevent");
+            if let Ok(contents) = std::fs::read_to_string(&uevent_path) {
+                let mut driver = None;
+                let mut pci_id = None;
+                for line in contents.lines() {
+                    if let Some(val) = line.strip_prefix("DRIVER=") {
+                        driver = Some(val.to_string());
+                    }
+                    if let Some(val) = line.strip_prefix("PCI_ID=") {
+                        pci_id = Some(val.to_string());
+                    }
+                }
+                match (driver, pci_id) {
+                    (Some(drv), Some(id)) => return Some(format!("{} ({})", drv, id)),
+                    (Some(drv), None) => return Some(drv),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_impl::*;

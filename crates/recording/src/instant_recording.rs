@@ -370,52 +370,61 @@ pub async fn spawn_instant_recording_actor(
 
     let (mut pipeline, video_info) = match inputs.capture_target {
         ScreenCaptureTarget::CameraOnly => {
-            let camera_feed = inputs.camera_feed.clone().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Camera-only recording requires a camera, but no camera is currently available. \
-                    Please select a camera in the recording settings before starting. \
-                    If you have already selected a camera, it may have been disconnected or \
-                    failed to initialize. Try reconnecting your camera or selecting a different one."
-                )
-            })?;
-
-            let output_path = content_dir.join("output.mp4");
-
-            let mut builder = OutputPipeline::builder(output_path.clone())
-                .with_video::<crate::sources::NativeCamera>(camera_feed.clone())
-                .with_timestamps(timestamps);
-
-            if let Some(mic_feed) = inputs.mic_feed.clone() {
-                builder = builder.with_audio_source::<crate::sources::Microphone>(mic_feed);
+            #[cfg(target_os = "linux")]
+            {
+                anyhow::bail!("Camera-only recording is not yet supported on Linux");
             }
 
-            #[cfg(target_os = "macos")]
-            let pipeline = builder
-                .build::<output_pipeline::AVFoundationCameraMuxer>(
-                    output_pipeline::AVFoundationCameraMuxerConfig::default(),
-                )
-                .await
-                .context("camera-only pipeline setup")?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let camera_feed = inputs.camera_feed.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Camera-only recording requires a camera, but no camera is currently available. \
+                        Please select a camera in the recording settings before starting. \
+                        If you have already selected a camera, it may have been disconnected or \
+                        failed to initialize. Try reconnecting your camera or selecting a different one."
+                    )
+                })?;
 
-            #[cfg(windows)]
-            let pipeline = builder
-                .build::<output_pipeline::WindowsCameraMuxer>(
-                    output_pipeline::WindowsCameraMuxerConfig {
-                        encoder_preferences: crate::capture_pipeline::EncoderPreferences::default(),
-                        ..Default::default()
+                let output_path = content_dir.join("output.mp4");
+
+                let mut builder = OutputPipeline::builder(output_path.clone())
+                    .with_video::<crate::sources::NativeCamera>(camera_feed.clone())
+                    .with_timestamps(timestamps);
+
+                if let Some(mic_feed) = inputs.mic_feed.clone() {
+                    builder = builder.with_audio_source::<crate::sources::Microphone>(mic_feed);
+                }
+
+                #[cfg(target_os = "macos")]
+                let pipeline = builder
+                    .build::<output_pipeline::AVFoundationCameraMuxer>(
+                        output_pipeline::AVFoundationCameraMuxerConfig::default(),
+                    )
+                    .await
+                    .context("camera-only pipeline setup")?;
+
+                #[cfg(windows)]
+                let pipeline = builder
+                    .build::<output_pipeline::WindowsCameraMuxer>(
+                        output_pipeline::WindowsCameraMuxerConfig {
+                            encoder_preferences:
+                                crate::capture_pipeline::EncoderPreferences::default(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .context("camera-only pipeline setup")?;
+
+                let video_info = *camera_feed.video_info();
+                (
+                    Pipeline {
+                        output: pipeline,
+                        video_info,
                     },
-                )
-                .await
-                .context("camera-only pipeline setup")?;
-
-            let video_info = *camera_feed.video_info();
-            (
-                Pipeline {
-                    output: pipeline,
                     video_info,
-                },
-                video_info,
-            )
+                )
+            }
         }
         _ => {
             #[cfg(windows)]
